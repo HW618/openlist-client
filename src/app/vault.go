@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 
 	"github.com/HW618/openlist-client/src/internal/access"
+	"github.com/HW618/openlist-client/src/internal/store"
 	"github.com/HW618/openlist-client/src/locales"
 )
 
@@ -24,7 +26,12 @@ type secretBackend interface {
 // has a secure store.
 const probeAccount = "openlist-client-probe"
 
-// vault keeps the tokens of the sites in the platform's secure store.
+// loginAccount is the account under which a site's username and password are
+// kept, beside the token kept under the site's ID.
+func loginAccount(siteID string) string { return "login:" + siteID }
+
+// vault keeps the tokens and accounts of the sites in the platform's secure
+// store.
 //
 // The store may make a call wait, as a keychain does while it asks the user,
 // so none of its calls run on the engine's goroutine: the tokens are read once
@@ -45,7 +52,11 @@ type vault struct {
 	mu      sync.Mutex
 	cache   map[string]string
 	touched map[string]bool // changed since the app started, which what is read must not replace
-	down    bool            // the platform has no secure store
+	// accounts are the usernames and passwords kept for signing in again when
+	// a token expires; accountTouched does for them what touched does.
+	accounts       map[string]store.Account
+	accountTouched map[string]bool
+	down           bool // the platform has no secure store
 
 	// queue is the work for the store, in order. It has no bound, so that a
 	// store that waits on the user, as a keychain does, never makes the call
@@ -57,7 +68,8 @@ type vault struct {
 }
 
 func newVault(b secretBackend, legacy func() (map[string]string, func())) *vault {
-	return &vault{backend: b, legacy: legacy, cache: map[string]string{}, touched: map[string]bool{}, wake: make(chan struct{}, 1)}
+	return &vault{backend: b, legacy: legacy, cache: map[string]string{}, touched: map[string]bool{},
+		accounts: map[string]store.Account{}, accountTouched: map[string]bool{}, wake: make(chan struct{}, 1)}
 }
 
 // run queues work for the goroutine that serves the store, which does it in
@@ -129,16 +141,69 @@ func (v *vault) Set(siteID, token string) error {
 	return nil
 }
 
-// Remove implements store.Secrets.
+// Remove implements store.Secrets. It deletes the account kept for the site
+// too: signing out means the app cannot sign in by itself any more.
 func (v *vault) Remove(siteID string) error {
 	v.mu.Lock()
 	delete(v.cache, siteID)
 	v.touched[siteID] = true
+	delete(v.accounts, siteID)
+	v.accountTouched[siteID] = true
 	down := v.down
 	v.mu.Unlock()
 	if !down {
 		v.run(func() {
 			if err := v.backend.Delete(siteID); err != nil {
+				v.fail(err)
+			}
+			if err := v.backend.Delete(loginAccount(siteID)); err != nil {
+				v.fail(err)
+			}
+		})
+	}
+	return nil
+}
+
+// Login implements store.Logins.
+func (v *vault) Login(siteID string) (store.Account, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	a, ok := v.accounts[siteID]
+	return a, ok
+}
+
+// SetLogin implements store.Logins: the account is in use at once and kept
+// as the store gets to it.
+func (v *vault) SetLogin(siteID string, account store.Account) error {
+	b, err := json.Marshal(account)
+	if err != nil {
+		return err
+	}
+	v.mu.Lock()
+	v.accounts[siteID] = account
+	v.accountTouched[siteID] = true
+	down := v.down
+	v.mu.Unlock()
+	if !down {
+		v.run(func() {
+			if err := v.backend.Set(loginAccount(siteID), string(b)); err != nil {
+				v.fail(err)
+			}
+		})
+	}
+	return nil
+}
+
+// RemoveLogin implements store.Logins.
+func (v *vault) RemoveLogin(siteID string) error {
+	v.mu.Lock()
+	delete(v.accounts, siteID)
+	v.accountTouched[siteID] = true
+	down := v.down
+	v.mu.Unlock()
+	if !down {
+		v.run(func() {
+			if err := v.backend.Delete(loginAccount(siteID)); err != nil {
 				v.fail(err)
 			}
 		})
@@ -153,6 +218,7 @@ func (v *vault) Preload(ids []string, done func()) {
 	v.run(func() {
 		defer done()
 		found := map[string]string{}
+		accounts := map[string]store.Account{}
 		for _, id := range ids {
 			tok, ok, err := v.backend.Get(id)
 			if err != nil {
@@ -165,11 +231,28 @@ func (v *vault) Preload(ids []string, done func()) {
 			if ok && tok != "" {
 				found[id] = tok
 			}
+			raw, ok, err := v.backend.Get(loginAccount(id))
+			if err != nil {
+				v.fail(err)
+				if errors.Is(err, core.ErrSecretsUnavailable) {
+					break
+				}
+				continue
+			}
+			var account store.Account
+			if ok && raw != "" && json.Unmarshal([]byte(raw), &account) == nil && account.User != "" {
+				accounts[id] = account
+			}
 		}
 		v.mu.Lock()
 		for id, tok := range found {
 			if !v.touched[id] {
 				v.cache[id] = tok
+			}
+		}
+		for id, account := range accounts {
+			if !v.accountTouched[id] {
+				v.accounts[id] = account
 			}
 		}
 		down := v.down
@@ -236,6 +319,10 @@ func (v *vault) Recheck() error {
 	for id, tok := range v.cache {
 		held[id] = tok
 	}
+	heldAccounts := make(map[string]store.Account, len(v.accounts))
+	for id, account := range v.accounts {
+		heldAccounts[id] = account
+	}
 	v.mu.Unlock()
 	if !was {
 		return nil
@@ -244,6 +331,14 @@ func (v *vault) Recheck() error {
 	v.run(func() {
 		for id, tok := range held {
 			if err := v.backend.Set(id, tok); err != nil {
+				v.fail(err)
+				kept <- err
+				return
+			}
+		}
+		for id, account := range heldAccounts {
+			b, _ := json.Marshal(account)
+			if err := v.backend.Set(loginAccount(id), string(b)); err != nil {
 				v.fail(err)
 				kept <- err
 				return

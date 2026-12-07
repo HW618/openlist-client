@@ -114,17 +114,29 @@ siteSwitcherTitle: 切换 OpenList 实例
 addNewSite: + 添加新站点
 addSiteTitle: 添加 OpenList 站点
 signInTitle: 登录此站点
+signInExpiredTitle: 重新登录此站点
+signInUserLabel: 用户名
+signInPassLabel: 密码
+signInExpiredHint: 登录已过期，无法用保存的登录信息自动恢复。请输入密码重新登录。
+loginModeLabel: 登录方式
+loginModeAccount: 账号密码（默认）
+loginModeToken: 访问令牌
 siteNameLabel: 站点名称 *
 siteNamePlaceholder: 例如：工作室服务器
 siteNameError: 请输入站点名称
 siteUrlLabel: 服务器地址 *
 siteUrlPlaceholder: https://pan.example.com
 siteUrlError: 请输入以 http:// 或 https:// 开头的有效地址
-siteTokenLabel: 访问令牌 (Token，可选)
+siteTokenLabel: 访问令牌 *
 siteTokenPlaceholder: ol_live_...
-siteUserLabel: 用户名（可选）
-siteUserPlaceholder: 用于登录并获取 Token
-sitePassLabel: 密码
+siteTokenNote: 令牌失效后需要重新获取并填写，不能自动重新登录。
+siteUserLabel: 用户名 *
+siteUserPlaceholder: OpenList 账号
+sitePassLabel: 密码 *
+siteAccountRequired: 请输入用户名和密码
+siteTokenRequired: 请输入访问令牌
+siteAccountNote: 登录信息保存在系统安全存储中（平台不支持时仅保留到本次运行）。登录过期后自动重新登录，不必再次输入密码；手动登出会删除保存的信息。
+siteAccountNoteWeb: 网页版只在本次会话内保存登录信息；刷新页面后需要重新登录。
 saveAndConnect: 保存并连接
 signInFailed: "登录失败：{message}"
 cancel: 取消
@@ -341,11 +353,21 @@ siteRoleGuest: 访客
 siteAuthOk: "已登录：{user} · {role}"
 siteAuthGuest: 以访客身份浏览
 siteNeedLogin: 未登录
+siteRelogin: 登录已过期，正在自动重新登录…
+siteReloginFailed: 自动重新登录失败，请重新输入密码
+signInAgainAction: 重新登录
+filesReloginTitle: 登录已过期，正在自动重新登录…
+filesReloginDesc: 正在使用本机保存的登录信息连接此站点，请稍候。
+filesReloginButton: 正在重新登录
+filesReloginFailedTitle: 自动重新登录失败
+filesReloginFailedDesc: 保存的登录信息已无法使用（密码可能已更改）。请重新输入密码。
 siteAccountDisabled: "账号 {user} 已被禁用"
 siteUnreachable: 无法连接
 toastSiteAuthOk: "{name}：已登录为 {user}（{latency}）"
 toastSiteGuest: "{name}：可连接，当前以访客身份浏览（{latency}）"
 toastSiteNeedLogin: "{name}：未登录或登录已过期，请重新登录"
+toastReloginDone: "{name}：登录已过期，已自动重新登录"
+toastReloginFailed: "{name}：自动重新登录失败，请重新输入密码"
 toastSiteDisabled: "{name}：账号 {user} 已被禁用"
 toastSiteFailReason: "{name}：无法连接（{reason}）"
 siteStatusLine: "{url} · {status}"

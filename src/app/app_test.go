@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -28,9 +29,11 @@ func TestMain(m *testing.M) {
 // fakeServer is an OpenList server with a tree of folders in memory.
 type fakeServer struct {
 	*httptest.Server
-	mu   sync.Mutex
-	tree map[string][]fakeEntry
-	logs []string
+	mu         sync.Mutex
+	tree       map[string][]fakeEntry
+	logs       []string
+	taskReads  int           // GETs of the admin-only task list
+	loginDelay time.Duration // slows sign-ins down, so requests can pile up
 }
 
 type fakeEntry struct {
@@ -52,6 +55,20 @@ func newFakeServer(t *testing.T) *fakeServer {
 	reply := func(w http.ResponseWriter, data any) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success", "data": data})
 	}
+	mux.HandleFunc("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Username, Password string }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.mu.Lock()
+		f.logs = append(f.logs, "login "+req.Username)
+		delay := f.loginDelay
+		f.mu.Unlock()
+		time.Sleep(delay)
+		if req.Username == "alice" && req.Password == "secret" {
+			reply(w, map[string]any{"token": "good"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 400, "message": "wrong username or password"})
+	})
 	mux.HandleFunc("/api/fs/list", func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ Path string }
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -125,6 +142,19 @@ func newFakeServer(t *testing.T) *fakeServer {
 		reply(w, map[string]any{"tasks": []any{}})
 	})
 	mux.HandleFunc("/api/admin/task/", func(w http.ResponseWriter, r *http.Request) {
+		// alice is no admin, as on a real server: the task list is refused
+		// with 403, not with an expired token. The other tokens stand for
+		// admins, so the offline tests keep their tasks.
+		f.mu.Lock()
+		if r.Method == http.MethodGet {
+			f.taskReads++
+		}
+		f.mu.Unlock()
+		switch r.Header.Get("Authorization") {
+		case "good", "demoted":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 403, "message": "You are not an admin"})
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		var data any = []any{}
@@ -146,6 +176,10 @@ func newFakeServer(t *testing.T) *fakeServer {
 			reply(w, map[string]any{"id": 3, "username": "alice", "role": 0})
 		case "admin":
 			reply(w, map[string]any{"id": 1, "username": "admin", "role": 2})
+		case "demoted":
+			// Says admin, though the admin-only task list refuses it: the
+			// role can change on the server between the two calls.
+			reply(w, map[string]any{"id": 5, "username": "alice", "role": 2})
 		case "off":
 			reply(w, map[string]any{"id": 4, "username": "bob", "role": 0, "disabled": true})
 		default:
@@ -171,6 +205,13 @@ func (f *fakeServer) log() []string {
 	return slices.Clone(f.logs)
 }
 
+// adminTaskReads is how many times the admin-only task list was asked for.
+func (f *fakeServer) adminTaskReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.taskReads
+}
+
 // seed is saved state with one site on the server.
 func seed(url string) nsgotest.Option { return seedIn(url, "") }
 
@@ -190,6 +231,21 @@ func startWith(t *testing.T, secrets store.Secrets, opts ...nsgotest.Option) *ns
 	notifyGuide = false
 	t.Cleanup(func() { notifyGuide = prevGuide })
 	return nsgotest.Start(t, func(cx *core.Scope) core.Node { return rootWith(cx, secrets) }, opts...)
+}
+
+// startWithApp is startWith that also hands back the app's state, for what
+// runs off the screen.
+func startWithApp(t *testing.T, secrets store.Secrets, opts ...nsgotest.Option) (*nsgotest.App, *App) {
+	prevGuide := notifyGuide
+	notifyGuide = false
+	t.Cleanup(func() { notifyGuide = prevGuide })
+	var state *App
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		node, a := buildRoot(cx, secrets)
+		state = a
+		return node
+	}, opts...)
+	return app, state
 }
 
 // readOnlyDir is a folder nothing can be written in.
@@ -214,13 +270,49 @@ func TestFirstRunAsksForASite(t *testing.T) {
 
 func TestAddSiteThenBrowse(t *testing.T) {
 	srv := newFakeServer(t)
-	app := start(t)
+	secrets := &store.MemorySecrets{}
+	app := startWith(t, secrets)
 	app.Press("id:add-site")
 	app.Type("id:site-name", "Studio")
 	app.Type("id:site-url", srv.URL)
+	app.Type("id:site-user", "alice")
+	app.Type("id:site-pass", "secret")
 	app.Press("id:site-save")
 	app.WaitFor("id:file-Docs", 2*time.Second)
 	app.WaitFor("id:site-pill >> text:Studio", time.Second)
+	if !slices.Contains(srv.log(), "login alice") {
+		t.Fatal("the site was not signed in to when it was added")
+	}
+	app.WaitUntil(2*time.Second, func() bool {
+		for _, s := range savedSites(t, app) {
+			if s.Name != "Studio" {
+				continue
+			}
+			tok, ok := secrets.Get(s.ID)
+			if !ok || tok != "good" {
+				return false
+			}
+			acct, ok := secrets.Login(s.ID)
+			return ok && acct.User == "alice" && acct.Pass == "secret"
+		}
+		return false
+	})
+}
+
+// savedSites reads the sites the app keeps.
+func savedSites(t *testing.T, app *nsgotest.App) []store.Site {
+	t.Helper()
+	raw, ok := app.Storage().GetItem("sites")
+	if !ok {
+		t.Fatal("no sites are saved")
+	}
+	var v struct {
+		Value []store.Site `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		t.Fatal(err)
+	}
+	return v.Value
 }
 
 func TestBrowsesIntoFoldersAndBack(t *testing.T) {
@@ -531,7 +623,9 @@ func TestParseLinks(t *testing.T) {
 
 func TestTransfersShowOfflineDownloadStatus(t *testing.T) {
 	srv := newFakeServer(t)
-	app := start(t, seed(srv.URL))
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, seed(srv.URL))
 	app.WaitFor("id:file-Docs", 2*time.Second)
 	app.Press("id:tab-transfers")
 	app.WaitFor("text:Offline downloads", 2*time.Second)
@@ -548,7 +642,9 @@ func TestTransfersShowOfflineDownloadStatus(t *testing.T) {
 
 func TestClearFinishedOfflineTasks(t *testing.T) {
 	srv := newFakeServer(t)
-	app := start(t, seed(srv.URL))
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, seed(srv.URL))
 	app.WaitFor("id:file-Docs", 2*time.Second)
 	app.Press("id:tab-transfers")
 	app.WaitFor("id:offline-clear-done", 2*time.Second)
@@ -1058,4 +1154,204 @@ func TestDesktopLocalDirUsesFolderPickerNotTextInput(t *testing.T) {
 	app.WaitUntil(time.Second, func() bool {
 		return len(app.DirectoryPicks) == 1 && slices.Contains(app.Texts(), picked)
 	})
+}
+
+// A token that expired is replaced by signing in with the account kept for
+// the site, so the user is not asked for anything.
+func TestExpiredTokenSignsInAgainWithTheSavedLogin(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-settings")
+	app.Press("text:Test")
+	app.WaitFor("text:"+srv.URL+" · Signed in as alice · User", 2*time.Second)
+	app.WaitFor("text:Home: the sign-in expired and the app signed in again", time.Second)
+	if tok, _ := secrets.Get("s1"); tok != "good" {
+		t.Fatalf("the token kept is %q, want the one the site gave", tok)
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 1 {
+		t.Fatalf("the app signed in %d times, want 1", n)
+	}
+}
+
+// A saved login that no longer works says so, and the sign-in sheet opens
+// with the username already there: typing the new password is enough.
+func TestFailedReloginAsksForThePassword(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "old"})
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-settings")
+	app.Press("text:Test")
+	app.WaitFor("text:"+srv.URL+" · Automatic sign-in failed; enter the password again", 2*time.Second)
+	app.WaitFor("text:Home: automatic sign-in failed. Enter the password.", time.Second)
+	app.Press("role:button Sign in again")
+	app.WaitFor("text:Sign in to this site again", time.Second)
+	app.WaitFor("text:The sign-in expired, and the saved login could not renew it. Enter your password to continue.", time.Second)
+	// The username was filled in from the saved login, so the password alone
+	// is enough.
+	app.Type("id:signin-pass", "secret")
+	app.Press("id:signin-confirm")
+	app.WaitFor("text:Signed in", 2*time.Second)
+	if tok, _ := secrets.Get("s1"); tok != "good" {
+		t.Fatalf("the token kept is %q, want the one the site gave", tok)
+	}
+	if acct, ok := secrets.Login("s1"); !ok || acct.Pass != "secret" {
+		t.Fatalf("the account kept is %+v, %v; want the new password", acct, ok)
+	}
+}
+
+// A site added with an access token keeps no account: the app cannot sign in
+// again by itself, and the token is all it has.
+func TestSiteAddedWithATokenKeepsNoLogin(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	app := startWith(t, secrets)
+	app.Press("id:add-site")
+	app.Type("id:site-name", "Token site")
+	app.Type("id:site-url", srv.URL)
+	app.Press("id:login-mode-token")
+	app.Type("id:site-token", "good")
+	app.Press("id:site-save")
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	saved := savedSites(t, app)
+	if len(saved) != 1 {
+		t.Fatalf("saved %d sites, want 1", len(saved))
+	}
+	if tok, ok := secrets.Get(saved[0].ID); !ok || tok != "good" {
+		t.Fatalf("the token kept is %q, %v", tok, ok)
+	}
+	if _, ok := secrets.Login(saved[0].ID); ok {
+		t.Fatal("a site added with a token kept an account")
+	}
+}
+
+// Requests that meet the expired token together wait for one sign-in, not one
+// each.
+func TestConcurrentRequestsShareOneSignIn(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.loginDelay = 100 * time.Millisecond
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app, state := startWithApp(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+
+	site := store.Site{ID: "s1", Name: "Home", URL: srv.URL}
+	ready := make(chan struct{})
+	tokens, errs := make([]string, 2), make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range tokens {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-ready
+			tokens[i], errs[i] = state.relogin(context.Background(), site, "stale")
+		}(i)
+	}
+	close(ready)
+	wg.Wait()
+	for i := range tokens {
+		if errs[i] != nil || tokens[i] != "good" {
+			t.Fatalf("relogin %d = %q, %v", i, tokens[i], errs[i])
+		}
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 1 {
+		t.Fatalf("the app signed in %d times, want 1", n)
+	}
+}
+
+// A normal account is not an admin: the app does not read the admin-only task
+// list for it at all, and says on the Transfers page why there is nothing to
+// show.
+func TestNormalUserDoesNotReadTheAdminTaskList(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "good")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-transfers")
+	app.WaitFor("text:Sign in with an admin account to see offline download progress.", 2*time.Second)
+	if n := srv.adminTaskReads(); n != 0 {
+		t.Fatalf("the app read the admin-only task list %d times for a normal account, want 0", n)
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 0 {
+		t.Fatalf("the app signed in %d times for a normal account, want 0", n)
+	}
+	if texts := app.Texts(); slices.Contains(texts, "Home: the sign-in expired and the app signed in again") {
+		t.Fatal("a normal account was reported as an expired sign-in")
+	}
+}
+
+// A 403 from the task list says the account is no admin, not that the token
+// expired, as when it was demoted after the role was read: the app must not
+// sign in again for it.
+func TestRefusedAdminTaskListDoesNotSignInAgain(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "demoted")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-transfers")
+	app.WaitFor("text:Sign in with an admin account to see offline download progress.", 2*time.Second)
+	if n := srv.adminTaskReads(); n == 0 {
+		t.Fatal("the task list was not read for an account the site calls an admin")
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 0 {
+		t.Fatalf("the app signed in %d times for a refused admin call, want 0", n)
+	}
+	if texts := app.Texts(); slices.Contains(texts, "Home: the sign-in expired and the app signed in again") {
+		t.Fatal("a refused admin call was reported as an expired sign-in")
+	}
+}
+
+// A token a sign-in just returned is used for the requests that meet the old
+// one: signing in again for each of them, one after another, would flood the
+// screens with sign-in notices.
+func TestReloginReusesTheTokenItJustReturned(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app, state := startWithApp(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+
+	site := store.Site{ID: "s1", Name: "Home", URL: srv.URL}
+	for i := 0; i < 3; i++ {
+		tok, err := state.relogin(context.Background(), site, "stale")
+		if err != nil || tok != "good" {
+			t.Fatalf("relogin %d = %q, %v", i, tok, err)
+		}
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 1 {
+		t.Fatalf("the app signed in %d times, want 1", n)
+	}
+}
+
+// A sign-in that failed is not tried again on every request: the site may
+// count the failures and lock the account out.
+func TestFailedReloginWaitsBeforeTryingAgain(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "wrong"})
+	app, state := startWithApp(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+
+	site := store.Site{ID: "s1", Name: "Home", URL: srv.URL}
+	for i := 0; i < 3; i++ {
+		if _, err := state.relogin(context.Background(), site, "stale"); err == nil {
+			t.Fatalf("relogin %d succeeded with a wrong password", i)
+		}
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 1 {
+		t.Fatalf("the app signed in %d times after a failed sign-in, want 1", n)
+	}
 }

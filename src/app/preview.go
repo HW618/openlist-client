@@ -52,8 +52,10 @@ func fetchPreview(ctx context.Context, r previewReq) (previewData, error) {
 	if err != nil {
 		return d, err
 	}
-	if sameHost(r.Client.BaseURL, obj.RawURL) && r.Client.Token != "" {
-		req.Header.Set("Authorization", r.Client.Token)
+	if sameHost(r.Client.BaseURL, obj.RawURL) {
+		if tok := r.Client.CurrentToken(); tok != "" {
+			req.Header.Set("Authorization", tok)
+		}
 	}
 	resp, err := downloadClient.Do(req)
 	if err != nil {

@@ -314,6 +314,15 @@ func (a *App) metaLine(cx *core.Scope) core.Node {
 	}}
 }
 
+// siteAuth is what the last test of the current site said of its account.
+func (a *App) siteAuth() authState {
+	s, ok := a.site()
+	if !ok {
+		return authUnknown
+	}
+	return a.status.Get()[s.ID].Auth
+}
+
 // bodyKind is what the middle of the Files page shows.
 func (a *App) bodyKind() string {
 	if !a.hasSite() {
@@ -332,6 +341,8 @@ func (a *App) bodyKind() string {
 		}
 	} else {
 		switch {
+		case n == 0 && a.siteAuth() == authRelogin:
+			return "relogin"
 		case n == 0 && a.listing.Loading():
 			return "loading"
 		case n == 0 && a.listing.Err() != nil:
@@ -359,6 +370,11 @@ func (a *App) filesBody(cx *core.Scope) core.Node {
 				ui.Button{Text: locales.AddSiteAction(cx), Icon: lucide.Plus, OnPress: func() { a.openSheet(sheetState{Kind: sheetAddSite}) }, TestID: "add-site"})
 		}),
 		show("loading", func(cx *core.Scope) core.Node { return loadingView(cx, locales.Loading(cx)) }),
+		show("relogin", func(cx *core.Scope) core.Node {
+			return emptyStateFunc(cx, lucide.CircleAlert, locales.FilesReloginTitle(cx),
+				func() string { return locales.FilesReloginDesc(cx) },
+				ui.Button{Text: locales.FilesReloginButton(cx), Variant: ui.ButtonSecondary, Disabled: func() bool { return true }})
+		}),
 		show("error", func(cx *core.Scope) core.Node { return a.errorView(cx) }),
 		show("empty", func(cx *core.Scope) core.Node {
 			return emptyState(cx, lucide.FolderOpen, locales.EmptyDirTitle(cx), locales.EmptyDirDesc(cx), nil)
@@ -379,12 +395,16 @@ func (a *App) errorView(cx *core.Scope) core.Node {
 		}
 		return a.listing.Err()
 	}
+	failed := func() bool { return a.siteAuth() == authReloginFailed }
 	desc := func() string {
 		e := err()
 		if e == nil {
 			return ""
 		}
 		if openlist.Unauthorized(e) {
+			if failed() {
+				return locales.FilesReloginFailedDesc(cx)
+			}
 			return locales.NeedLoginDesc(cx)
 		}
 		return errText(e)
@@ -397,9 +417,17 @@ func (a *App) errorView(cx *core.Scope) core.Node {
 		}
 	}, TestID: "retry"}
 	login := core.Show{When: func() bool { e := err(); return e != nil && openlist.Unauthorized(e) }, Then: func(cx *core.Scope) core.Node {
-		return ui.Button{Text: locales.SignInAction(cx), OnPress: func() { a.openSheet(sheetState{Kind: sheetSignIn}) }}
+		label := locales.SignInAction(cx)
+		if failed() {
+			label = locales.SignInAgainAction(cx)
+		}
+		return ui.Button{Text: label, OnPress: func() { a.openSheet(sheetState{Kind: sheetSignIn}) }}
 	}}
-	return emptyStateFunc(cx, lucide.CircleAlert, locales.LoadFailed(cx), desc, buttons(retry, login))
+	title := locales.LoadFailed(cx)
+	if failed() {
+		title = locales.FilesReloginFailedTitle(cx)
+	}
+	return emptyStateFunc(cx, lucide.CircleAlert, title, desc, buttons(retry, login))
 }
 
 // itemKey names an item together with what is shown of it, so a row is built

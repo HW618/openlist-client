@@ -19,7 +19,9 @@ import (
 // paints ~1% of the track when the text already says ~89%.
 func TestOfflineProgressBarUsesPercentScale(t *testing.T) {
 	srv := newFakeServer(t)
-	app := start(t, seed(srv.URL))
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, seed(srv.URL))
 	app.WaitFor("id:file-Docs", 2*time.Second)
 	app.Press("id:tab-transfers")
 	app.WaitFor("text:Downloading · 42% · [aria2]: downloading", 2*time.Second)

@@ -60,7 +60,10 @@ func (a *App) transfersPage(cx *core.Scope) core.Node {
 			a.offlineSection(cx),
 			core.Each(shown.Get, func(t transfer.Task) string { return t.ID },
 				func(cx *core.Scope, task func() transfer.Task, _ func() int) core.Node { return a.taskCard(cx, task) })}}}}
-	empty := core.Show{When: func() bool { return len(shown.Get()) == 0 && len(a.offlineShown()) == 0 && a.offline.Get().Err == "" }, Then: func(cx *core.Scope) core.Node {
+	empty := core.Show{When: func() bool {
+		st := a.offline.Get()
+		return len(shown.Get()) == 0 && len(a.offlineShown()) == 0 && !st.Admin && st.Err == ""
+	}, Then: func(cx *core.Scope) core.Node {
 		return emptyState(cx, lucide.ArrowLeftRight, locales.TransfersEmptyTitle(cx), locales.TransfersEmptyDesc(cx), nil)
 	}, Else: func(cx *core.Scope) core.Node { return list }}
 	return page(cx,

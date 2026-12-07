@@ -3,10 +3,13 @@ package openlist
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -250,13 +253,13 @@ func TestOfflineTasksAreListedWithRunningFirst(t *testing.T) {
 func TestAbsoluteRejectsNonHTTPSchemes(t *testing.T) {
 	c := &Client{BaseURL: "https://pan.example.com"}
 	for in, want := range map[string]string{
-		"/d/a.txt":                 "https://pan.example.com/d/a.txt",
-		"d/a.txt":                  "https://pan.example.com/d/a.txt",
-		"https://cdn.example/a":    "https://cdn.example/a",
-		"http://cdn.example/a":     "http://cdn.example/a",
-		"file:///etc/passwd":       "",
-		"javascript:alert(1)":      "",
-		"data:text/html,<script>":  "",
+		"/d/a.txt":                "https://pan.example.com/d/a.txt",
+		"d/a.txt":                 "https://pan.example.com/d/a.txt",
+		"https://cdn.example/a":   "https://cdn.example/a",
+		"http://cdn.example/a":    "http://cdn.example/a",
+		"file:///etc/passwd":      "",
+		"javascript:alert(1)":     "",
+		"data:text/html,<script>": "",
 	} {
 		if got := c.Absolute(in); got != want {
 			t.Errorf("Absolute(%q) = %q, want %q", in, got, want)
@@ -298,5 +301,228 @@ func TestCheckRedirectStripsAuthOnHTTPSDowngrade(t *testing.T) {
 	fileReq, _ := http.NewRequest(http.MethodGet, "file:///etc/passwd", nil)
 	if err := CheckRedirect(fileReq, []*http.Request{prevReq}); err == nil {
 		t.Fatal("expected error for non-HTTP redirect scheme")
+	}
+}
+
+// A call the server refused for its token is sent again once, after the app
+// signed in and replaced the token.
+func TestCallSignsInAgainAfterTheTokenExpires(t *testing.T) {
+	var mu sync.Mutex
+	logins := 0
+	var seen []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success", "data": map[string]any{"token": "fresh"}})
+	})
+	mux.HandleFunc("/api/me", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("Authorization"))
+		mu.Unlock()
+		if r.Header.Get("Authorization") != "fresh" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "token is expired"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success", "data": map[string]any{"id": 1, "username": "alice", "role": 0}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, Token: "stale"}
+	var rejected []string
+	c.SetReauth(func(_ context.Context, tok string) (string, error) {
+		mu.Lock()
+		logins++
+		rejected = append(rejected, tok)
+		mu.Unlock()
+		return "fresh", nil
+	})
+	u, err := c.Me(context.Background())
+	if err != nil || u.Username != "alice" {
+		t.Fatalf("Me = %+v, %v", u, err)
+	}
+	if logins != 1 {
+		t.Fatalf("signed in %d times, want 1", logins)
+	}
+	if want := []string{"stale"}; !slices.Equal(rejected, want) {
+		t.Fatalf("the sign-in was asked for a rejected token %v, want %v", rejected, want)
+	}
+	if want := []string{"stale", "fresh"}; !slices.Equal(seen, want) {
+		t.Fatalf("the requests sent %v, want %v", seen, want)
+	}
+	if c.CurrentToken() != "fresh" {
+		t.Fatalf("CurrentToken = %q after the sign-in", c.CurrentToken())
+	}
+}
+
+// A sign-in that fails leaves the original refusal in place, and the caller
+// is not told the wrong thing.
+func TestCallKeepsTheRefusalWhenTheSignInFails(t *testing.T) {
+	var mu sync.Mutex
+	logins := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/me", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "token is expired"})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, Token: "stale"}
+	c.SetReauth(func(context.Context, string) (string, error) {
+		mu.Lock()
+		logins++
+		mu.Unlock()
+		return "", errors.New("wrong password")
+	})
+	_, err := c.Me(context.Background())
+	if !Unauthorized(err) {
+		t.Fatalf("Me gave %v, want the server's refusal", err)
+	}
+	if logins != 1 {
+		t.Fatalf("signed in %d times, want 1", logins)
+	}
+	if c.CurrentToken() != "stale" {
+		t.Fatalf("CurrentToken = %q after a failed sign-in", c.CurrentToken())
+	}
+}
+
+// A 403 for an action the account may not do does not say the token expired:
+// signing in again cannot change it, so the client does not.
+func TestCallDoesNotSignInForWhatTheAccountMayNotDo(t *testing.T) {
+	logins := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/admin/task/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 403, "message": "You are not an admin"})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, Token: "good"}
+	c.SetReauth(func(context.Context, string) (string, error) {
+		logins++
+		return "fresh", nil
+	})
+	_, err := c.OfflineTasks(context.Background())
+	if err == nil {
+		t.Fatal("OfflineTasks succeeded without admin rights")
+	}
+	if !Unauthorized(err) || TokenExpired(err) {
+		t.Fatalf("OfflineTasks gave %v, want a refusal that is not an expired token", err)
+	}
+	if logins != 0 {
+		t.Fatalf("signed in %d times for a 403, want 0", logins)
+	}
+}
+
+// A request that meets a token another request has already renewed sends
+// itself again with it, instead of signing in a second time.
+func TestCallUsesTheTokenAnotherRequestRenewed(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	logins := 0
+	started := make(chan struct{})
+	released := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/me", func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get("Authorization")
+		mu.Lock()
+		seen = append(seen, tok)
+		mu.Unlock()
+		if tok != "fresh" {
+			close(started)
+			<-released
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "token is expired"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success", "data": map[string]any{"id": 1, "username": "alice"}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, Token: "stale"}
+	c.SetReauth(func(context.Context, string) (string, error) {
+		mu.Lock()
+		logins++
+		mu.Unlock()
+		return "", errors.New("must not sign in")
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Me(context.Background())
+		done <- err
+	}()
+	<-started
+	c.adoptToken("fresh")
+	close(released)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if logins != 0 {
+		t.Fatalf("signed in %d times, want 0", logins)
+	}
+	if want := []string{"stale", "fresh"}; !slices.Equal(seen, want) {
+		t.Fatalf("the requests sent %v, want %v", seen, want)
+	}
+}
+
+// An upload reads its body once, so after a sign-in it is sent again from the
+// start: the server gets the whole file, not the rest of it.
+func TestPutStartsTheBodyOverAfterTheTokenExpires(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	attempt := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success", "data": map[string]any{"token": "fresh"}})
+	})
+	mux.HandleFunc("/api/fs/put", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		attempt++
+		n := attempt
+		mu.Unlock()
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "token is expired"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success"})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, Token: "stale"}
+	c.SetReauth(func(context.Context, string) (string, error) { return "fresh", nil })
+	body := "hello, world"
+	if err := c.Put(context.Background(), "/a.txt", strings.NewReader(body), int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{body, body}; !slices.Equal(bodies, want) {
+		t.Fatalf("the server read %q, want %q", bodies, want)
+	}
+}
+
+// A body that cannot be read again is not sent by the client: the caller,
+// which can open the file anew, sends it again.
+func TestPutDoesNotRetryAStreamItCannotRewind(t *testing.T) {
+	mux := http.NewServeMux()
+	puts := 0
+	var mu sync.Mutex
+	mux.HandleFunc("/api/fs/put", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		puts++
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "token is expired"})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, Token: "stale"}
+	c.SetReauth(func(context.Context, string) (string, error) { return "fresh", nil })
+	if err := c.Put(context.Background(), "/a.txt", io.LimitReader(strings.NewReader("body"), 4), 4); !Unauthorized(err) {
+		t.Fatalf("Put gave %v, want the refusal", err)
+	}
+	if puts != 1 {
+		t.Fatalf("the upload was sent %d times, want 1", puts)
 	}
 }

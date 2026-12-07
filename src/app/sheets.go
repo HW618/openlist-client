@@ -190,9 +190,22 @@ func (a *App) sitesSheet(cx *core.Scope, _ sheetState) core.Node {
 		[]core.Node{core.View{Style: core.Style{Gap: 8}, Children: []core.Node{rows}}}, nil)
 }
 
+// loginMode is how a site is signed in to when it is added.
+type loginMode uint8
+
+const (
+	// loginModeAccount signs in with a username and password, and keeps them
+	// to sign in again when the token expires.
+	loginModeAccount loginMode = iota
+	// loginModeToken uses an access token the user brings, which the app
+	// cannot renew.
+	loginModeToken
+)
+
 func (a *App) addSiteSheet(cx *core.Scope, _ sheetState) core.Node {
 	name, url, token := core.NewSignal(cx, ""), core.NewSignal(cx, ""), core.NewSignal(cx, "")
 	user, pass := core.NewSignal(cx, ""), core.NewSignal(cx, "")
+	mode := core.NewSignal(cx, loginModeAccount)
 	nameErr, urlErr, formErr := core.NewSignal(cx, ""), core.NewSignal(cx, ""), core.NewSignal(cx, "")
 	busy := core.NewSignal(cx, false)
 	submit := func() {
@@ -208,16 +221,30 @@ func (a *App) addSiteSheet(cx *core.Scope, _ sheetState) core.Node {
 			urlErr.Set(locales.SiteUrlError(cx))
 			bad = true
 		}
+		account := mode.Get() == loginModeAccount
+		if account && (strings.TrimSpace(user.Get()) == "" || pass.Get() == "") {
+			formErr.Set(locales.SiteAccountRequired(cx))
+			bad = true
+		}
+		if !account && strings.TrimSpace(token.Get()) == "" {
+			formErr.Set(locales.SiteTokenRequired(cx))
+			bad = true
+		}
 		if bad || busy.Get() {
 			return
 		}
 		busy.Set(true)
-		a.addSite(name.Get(), url.Get(), token.Get(), user.Get(), pass.Get(), func(err error) {
+		done := func(err error) {
 			busy.Set(false)
 			if err != nil {
 				formErr.Set(locales.SignInFailed(cx, errText(err)))
 			}
-		})
+		}
+		if account {
+			a.addSite(name.Get(), url.Get(), "", user.Get(), pass.Get(), done)
+			return
+		}
+		a.addSite(name.Get(), url.Get(), token.Get(), "", "", done)
 	}
 	urlIn := textInput(url, locales.SiteUrlLabel(cx), locales.SiteUrlPlaceholder(cx), func(in *ui.Input) {
 		in.NoAutoCorrect = true
@@ -225,24 +252,60 @@ func (a *App) addSiteSheet(cx *core.Scope, _ sheetState) core.Node {
 		in.KeyboardType = core.KeyboardURL
 		in.TestID = "site-url"
 	})
+	modeTabs := ui.Tabs[loginMode]{
+		Options: []ui.Option[loginMode]{
+			{Value: loginModeAccount, Label: locales.LoginModeAccount(cx), TestID: "login-mode-account"},
+			{Value: loginModeToken, Label: locales.LoginModeToken(cx), TestID: "login-mode-token"},
+		},
+		Value:    mode.Get,
+		OnChange: func(m loginMode) { mode.Set(m); formErr.Set("") },
+		Equal:    true,
+		Label:    locales.LoginModeLabel(cx),
+		TestID:   "login-mode",
+	}
+	note := locales.SiteAccountNote(cx)
+	if isWeb() {
+		note = locales.SiteAccountNoteWeb(cx)
+	}
+	accountFields := core.Show{
+		When: func() bool { return mode.Get() == loginModeAccount },
+		Then: func(cx *core.Scope) core.Node {
+			return col(0,
+				field(cx, locales.SiteUserLabel(cx), textInput(user, locales.SiteUserLabel(cx), locales.SiteUserPlaceholder(cx), func(in *ui.Input) {
+					in.NoAutoCorrect = true
+					in.AutoCapitalize = core.AutoCapitalizeNone
+					in.TestID = "site-user"
+				}), nil),
+				field(cx, locales.SitePassLabel(cx), textInput(pass, locales.SitePassLabel(cx), "", func(in *ui.Input) {
+					in.Masked = true
+					in.OnSubmit = func(string) { submit() }
+					in.TestID = "site-pass"
+				}), formErr.Get),
+				txt(cx, note, theme.TypeCaption, cMuted))
+		},
+	}
+	tokenFields := core.Show{
+		When: func() bool { return mode.Get() == loginModeToken },
+		Then: func(cx *core.Scope) core.Node {
+			return col(0,
+				field(cx, locales.SiteTokenLabel(cx), textInput(token, locales.SiteTokenLabel(cx), locales.SiteTokenPlaceholder(cx), func(in *ui.Input) {
+					in.Masked = true
+					in.NoAutoCorrect = true
+					in.OnSubmit = func(string) { submit() }
+					in.TestID = "site-token"
+				}), formErr.Get),
+				txt(cx, locales.SiteTokenNote(cx), theme.TypeCaption, cMuted))
+		},
+	}
 	return a.sheetFrame(locales.AddSiteTitle(cx), []core.Node{
 		field(cx, locales.SiteNameLabel(cx), textInput(name, locales.SiteNameLabel(cx), locales.SiteNamePlaceholder(cx), func(in *ui.Input) { in.TestID = "site-name" }), nameErr.Get),
 		field(cx, locales.SiteUrlLabel(cx), urlIn, urlErr.Get),
-		field(cx, locales.SiteTokenLabel(cx), textInput(token, locales.SiteTokenLabel(cx), locales.SiteTokenPlaceholder(cx), func(in *ui.Input) {
-			in.Masked = true
-			in.NoAutoCorrect = true
-			in.TestID = "site-token"
-		}), nil),
-		field(cx, locales.SiteUserLabel(cx), textInput(user, locales.SiteUserLabel(cx), locales.SiteUserPlaceholder(cx), func(in *ui.Input) {
-			in.NoAutoCorrect = true
-			in.AutoCapitalize = core.AutoCapitalizeNone
-			in.TestID = "site-user"
-		}), nil),
-		field(cx, locales.SitePassLabel(cx), textInput(pass, locales.SitePassLabel(cx), "", func(in *ui.Input) {
-			in.Masked = true
-			in.OnSubmit = func(string) { submit() }
-			in.TestID = "site-pass"
-		}), formErr.Get),
+		core.View{Style: core.Style{Gap: 6}, Children: []core.Node{
+			txt(cx, locales.LoginModeLabel(cx), theme.TypeCaption.Merge(core.Style{FontWeight: ui.Semibold}), cSecond),
+			modeTabs,
+		}},
+		accountFields,
+		tokenFields,
 	}, []core.Node{
 		ui.Button{Text: locales.Cancel(cx), Variant: ui.ButtonSecondary, Flex: 1, OnPress: a.closeSheet},
 		ui.Button{Text: locales.SaveAndConnect(cx), Flex: 1, OnPress: submit, Disabled: busy.Get, TestID: "site-save"},
@@ -250,7 +313,13 @@ func (a *App) addSiteSheet(cx *core.Scope, _ sheetState) core.Node {
 }
 
 func (a *App) signInSheet(cx *core.Scope, _ sheetState) core.Node {
-	user, pass, problem := core.NewSignal(cx, ""), core.NewSignal(cx, ""), core.NewSignal(cx, "")
+	s, hasSite := a.site()
+	acct := store.Account{}
+	if hasSite {
+		acct, _ = a.savedLogin(s.ID)
+	}
+	user := core.NewSignal(cx, acct.User)
+	pass, problem := core.NewSignal(cx, ""), core.NewSignal(cx, "")
 	busy := core.NewSignal(cx, false)
 	submit := func() {
 		if busy.Get() {
@@ -265,19 +334,37 @@ func (a *App) signInSheet(cx *core.Scope, _ sheetState) core.Node {
 			}
 		})
 	}
-	return a.sheetFrame(locales.SignInTitle(cx), []core.Node{
-		field(cx, locales.SiteUserLabel(cx), textInput(user, locales.SiteUserLabel(cx), "", func(in *ui.Input) {
+	failed := hasSite && a.status.Get()[s.ID].Auth == authReloginFailed
+	title := locales.SignInTitle(cx)
+	var hint core.Node = core.View{}
+	if failed {
+		title = locales.SignInExpiredTitle(cx)
+		hint = txt(cx, locales.SignInExpiredHint(cx), theme.TypeCaption, cMuted)
+	}
+	note := locales.SiteAccountNote(cx)
+	if isWeb() {
+		note = locales.SiteAccountNoteWeb(cx)
+	}
+	// The saved login fills the username in, so the password is what to type.
+	focusUser := acct.User == ""
+	return a.sheetFrame(title, []core.Node{
+		hint,
+		field(cx, locales.SignInUserLabel(cx), textInput(user, locales.SignInUserLabel(cx), locales.SiteUserPlaceholder(cx), func(in *ui.Input) {
 			in.NoAutoCorrect = true
 			in.AutoCapitalize = core.AutoCapitalizeNone
-			in.AutoFocus = true
+			in.AutoFocus = focusUser
+			in.TestID = "signin-user"
 		}), nil),
-		field(cx, locales.SitePassLabel(cx), textInput(pass, locales.SitePassLabel(cx), "", func(in *ui.Input) {
+		field(cx, locales.SignInPassLabel(cx), textInput(pass, locales.SignInPassLabel(cx), "", func(in *ui.Input) {
 			in.Masked = true
+			in.AutoFocus = !focusUser
 			in.OnSubmit = func(string) { submit() }
+			in.TestID = "signin-pass"
 		}), problem.Get),
+		txt(cx, note, theme.TypeCaption, cMuted),
 	}, []core.Node{
 		ui.Button{Text: locales.Cancel(cx), Variant: ui.ButtonSecondary, Flex: 1, OnPress: a.closeSheet},
-		ui.Button{Text: locales.SignInAction(cx), Flex: 1, OnPress: submit, Disabled: busy.Get},
+		ui.Button{Text: locales.SignInAction(cx), Flex: 1, OnPress: submit, Disabled: busy.Get, TestID: "signin-confirm"},
 	})
 }
 

@@ -244,12 +244,23 @@ func (a *App) runner(transfer.Task) transfer.RunFunc {
 				// Uploads can exceed apiHTTP's 30s timeout; bound them by task ctx instead.
 				uc := *c
 				uc.HTTP = uploadClient
+				sent := uc.CurrentToken()
 				err = uc.Put(ctx, t.RemotePath, pr, size)
 				_ = r.Close()
 				if err == nil {
 					return nil
 				}
 				lastErr = err
+				// The body was read already, so a sign-in cannot be followed by
+				// sending it again here: the next attempt opens the file anew
+				// and sends it with the renewed token.
+				if openlist.TokenExpired(err) {
+					if rerr := uc.ReauthNow(ctx, sent); rerr == nil {
+						if attempt < maxTries {
+							continue
+						}
+					}
+				}
 				var apiErr *openlist.APIError
 				if errors.As(err, &apiErr) && apiErr.Code < 500 && apiErr.Code != 408 && apiErr.Code != 429 {
 					return err
@@ -303,8 +314,10 @@ func (a *App) runDownload(ctx context.Context, c *openlist.Client, t transfer.Ta
 			return transfer.Target{}, transfer.Permanent(errors.New("download: server returned no valid URL"))
 		}
 		header := http.Header{"User-Agent": {transferUserAgent}}
-		if sameHost(c.BaseURL, obj.RawURL) && c.Token != "" {
-			header.Set("Authorization", c.Token)
+		if sameHost(c.BaseURL, obj.RawURL) {
+			if tok := c.CurrentToken(); tok != "" {
+				header.Set("Authorization", tok)
+			}
 		}
 		return transfer.Target{URL: obj.RawURL, Header: header}, nil
 	}

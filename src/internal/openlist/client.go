@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,74 @@ type Client struct {
 	Token string
 	// HTTP is the client requests go through; http.DefaultClient when nil.
 	HTTP *http.Client
+
+	// reauth gets a token to replace the one the server rejected, rejected
+	// being that token, when the app keeps the account of the site. It may
+	// wait on the network.
+	reauth func(ctx context.Context, rejected string) (string, error)
+	// renewed holds the token reauth returned; copies of the client share it,
+	// so a renewal reaches every request of the site.
+	renewed *renewedToken
+}
+
+// renewedToken is the token reauth replaced Token with.
+type renewedToken struct {
+	mu  sync.RWMutex
+	tok string
+}
+
+// SetReauth makes the client ask f for another token when the server rejects
+// the one it has; copies of the client share the token f returns. f is given
+// the token that was rejected, so it can tell whether another request has
+// already replaced it, and then return that one instead of signing in again.
+func (c *Client) SetReauth(f func(ctx context.Context, rejected string) (string, error)) {
+	c.reauth = f
+	if c.renewed == nil {
+		c.renewed = &renewedToken{}
+	}
+}
+
+// CurrentToken is the token requests send: Token, or the one a renewal
+// replaced it with.
+func (c *Client) CurrentToken() string {
+	if c.renewed == nil {
+		return c.Token
+	}
+	c.renewed.mu.RLock()
+	defer c.renewed.mu.RUnlock()
+	if c.renewed.tok != "" {
+		return c.renewed.tok
+	}
+	return c.Token
+}
+
+// adoptToken makes tok the token of the client and of its copies.
+func (c *Client) adoptToken(tok string) {
+	if c.renewed == nil {
+		return
+	}
+	c.renewed.mu.Lock()
+	c.renewed.tok = tok
+	c.renewed.mu.Unlock()
+}
+
+// ReauthNow renews the token and adopts it; it is for a request whose body
+// cannot be sent again, such as an upload. rejected is the token that request
+// used, so a token another request has already renewed is not signed in for a
+// second time.
+func (c *Client) ReauthNow(ctx context.Context, rejected string) error {
+	if c.reauth == nil {
+		return errors.New("openlist: no saved login to renew the token with")
+	}
+	tok, err := c.reauth(ctx, rejected)
+	if err != nil {
+		return err
+	}
+	if tok == "" {
+		return errors.New("openlist: the server returned an empty token")
+	}
+	c.adoptToken(tok)
+	return nil
 }
 
 // APIError is an error the server answered with.
@@ -47,8 +116,19 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("openlist: %s (%d)", e.Message, e.Code)
 }
 
-// Unauthorized reports whether err says the token is missing, wrong or
-// expired.
+// TokenExpired reports whether err says the token itself was refused: it is
+// missing, wrong, expired, invalidated, or belongs to a disabled account. A
+// request that met it can be sent again after signing in.
+//
+// A server also answers 403 when the account may not do something, which no
+// sign-in changes; use Unauthorized for that.
+func TokenExpired(err error) bool {
+	var a *APIError
+	return errors.As(err, &a) && a.Code == 401
+}
+
+// Unauthorized reports whether err says the app cannot use the site as it is:
+// the token was refused (401), or the account has no right to do this (403).
 func Unauthorized(err error) bool {
 	var a *APIError
 	return errors.As(err, &a) && (a.Code == 401 || a.Code == 403)
@@ -160,15 +240,36 @@ func (c *Client) newRequest(ctx context.Context, method, p string, body io.Reade
 	if err != nil {
 		return nil, err
 	}
-	if c.Token != "" {
-		req.Header.Set("Authorization", c.Token)
+	if tok := c.CurrentToken(); tok != "" {
+		req.Header.Set("Authorization", tok)
 	}
 	return req, nil
 }
 
 // call sends body as JSON to the endpoint and decodes the envelope's data
-// into out, which may be nil.
+// into out, which may be nil. When the server refuses the token and the app
+// keeps the account of the site, it signs in again and sends the request once
+// more. A token another request has already renewed is used as it is, without
+// signing in again: several requests in flight meet one expiry together.
 func (c *Client) call(ctx context.Context, method, p string, body, out any) error {
+	sent := c.CurrentToken()
+	err := c.callOnce(ctx, method, p, body, out)
+	if err == nil || !TokenExpired(err) {
+		return err
+	}
+	if tok := c.CurrentToken(); tok != "" && tok != sent {
+		return c.callOnce(ctx, method, p, body, out)
+	}
+	if c.reauth == nil {
+		return err
+	}
+	if rerr := c.ReauthNow(ctx, sent); rerr != nil {
+		return err
+	}
+	return c.callOnce(ctx, method, p, body, out)
+}
+
+func (c *Client) callOnce(ctx context.Context, method, p string, body, out any) error {
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -362,8 +463,41 @@ func (c *Client) Copy(ctx context.Context, src, dst string, names []string) erro
 	return c.call(ctx, http.MethodPost, "/api/fs/copy", map[string]any{"src_dir": Clean(src), "dst_dir": Clean(dst), "names": names}, nil)
 }
 
-// Put uploads r, size bytes long, to the file at p, replacing it.
+// Put uploads r, size bytes long, to the file at p, replacing it. A body that
+// can be read again is sent once more after a sign-in; a stream is left to
+// the caller to restart.
 func (c *Client) Put(ctx context.Context, p string, r io.Reader, size int64) error {
+	sent := c.CurrentToken()
+	seeker, rewindable := r.(io.Seeker)
+	var at int64
+	if rewindable {
+		pos, err := seeker.Seek(0, io.SeekCurrent)
+		if err != nil {
+			rewindable = false
+		} else {
+			at = pos
+		}
+	}
+	err := c.putOnce(ctx, p, r, size)
+	if err == nil || !TokenExpired(err) || !rewindable {
+		return err
+	}
+	if _, serr := seeker.Seek(at, io.SeekStart); serr != nil {
+		return err
+	}
+	if tok := c.CurrentToken(); tok != "" && tok != sent {
+		return c.putOnce(ctx, p, r, size)
+	}
+	if c.reauth == nil {
+		return err
+	}
+	if rerr := c.ReauthNow(ctx, sent); rerr != nil {
+		return err
+	}
+	return c.putOnce(ctx, p, r, size)
+}
+
+func (c *Client) putOnce(ctx context.Context, p string, r io.Reader, size int64) error {
 	req, err := c.newRequest(ctx, http.MethodPut, "/api/fs/put", r)
 	if err != nil {
 		return err

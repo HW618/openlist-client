@@ -17,6 +17,8 @@
     预览 / 悬浮按钮 .......................... src/app/preview.go · src/app/fabview.go
     预览返回（Android 返回手势 / 桌面 Esc；Android 14+ 预测性返回） ... src/app/preview.go
     图片预览 · 保存到相册（Android/iOS） ..... src/app/preview.go · mobile.SavePhoto
+    添加站点 · 登录方式（账号密码默认 / 访问令牌） ... src/app/sheets.go · src/app/ops.go
+    登录过期自动重新登录（凭据存安全存储） .... src/app/ops.go · src/app/vault.go · src/app/settings.go · src/app/files.go
 
   演示参数（URL query）
     ?platform=desktop|web|android   切换“本机默认下载位置”的平台变体
@@ -25,6 +27,7 @@
     ?notify=progress                演示一条正在进行的任务进度通知（实时更新进度条，可点击跳到传输）
     ?tray=1                         演示桌面端系统托盘菜单（含实时传输进度、显示窗口、打开传输、退出）
     ?quit=1                         演示活跃传输时的「仍有传输正在进行」退出确认对话框
+    ?relogin=1                      演示登录过期后自动重新登录；?relogin=failed 演示自动重登失败
     （默认）首次启动引导开启通知权限：弹出「允许通知」对话框，点「允许通知」再请求系统权限
 
   布局沿用 OD-LAYOUT-PRIMITIVES v1，样式沿用 Apple Design System 令牌与平台中性手机外壳。
@@ -2200,6 +2203,8 @@
         selectedIds: new Set(),
         fabOpen: false,
         sitesExpanded: false,
+        addSiteMode: 'account', // 'account' | 'token'
+        signInReason: '', // '' | 'expired'
         platform: (new URLSearchParams(location.search).get('platform') || 'desktop'), // 'desktop' | 'web' | 'android'
         webFolderName: '',
         siteStatus: {}, // siteId -> { checking, truth, latency }
@@ -2220,7 +2225,7 @@
 
         sites: [
           {
-            id: 'site-1', truth: 'admin', user: 'admin', name: 'OpenList 主站', url: 'https://pan.openlist.dev', token: 'ol_live_98a2f1', online: true, latency: '22ms',
+            id: 'site-1', truth: 'admin', user: 'admin', name: 'OpenList 主站', url: 'https://pan.openlist.dev', token: 'ol_live_98a2f1', savedLogin: true, online: true, latency: '22ms',
             settings: {
               defaultFilesPathIds: ['root'],
               defaultOfflinePathIds: ['root', 'mnt-local'],
@@ -2229,7 +2234,7 @@
             }
           },
           {
-            id: 'site-2', truth: 'user', user: 'alice', name: '家庭 NAS · 局域网', url: 'http://192.168.1.10:5244', token: 'ol_lan_44c8e0', online: true, latency: '4ms',
+            id: 'site-2', truth: 'user', user: 'alice', name: '家庭 NAS · 局域网', url: 'http://192.168.1.10:5244', token: 'ol_lan_44c8e0', savedLogin: true, online: true, latency: '4ms',
             settings: {
               defaultFilesPathIds: ['root', 'mnt-local'],
               defaultOfflinePathIds: ['root', 'mnt-ali', 'dir-media'],
@@ -2238,7 +2243,7 @@
             }
           },
           {
-            id: 'site-3', truth: 'need-login', user: '', name: '归档镜像节点', url: 'https://mirror.example.org', token: '', online: false, latency: '超时',
+            id: 'site-3', truth: 'need-login', user: '', name: '归档镜像节点', url: 'https://mirror.example.org', token: '', savedLogin: false, online: false, latency: '超时',
             settings: {
               defaultFilesPathIds: ['root', 'mnt-123'],
               defaultOfflinePathIds: ['root', 'mnt-123'],
@@ -2825,14 +2830,25 @@
         const filesEmptyActions = $('#filesEmptyActions');
         filesEmptyActions.innerHTML = '';
 
-        // 站点还没有登录凭据：目录无法读取，给出“重试 / 登录”（客户端 errorView）
+        // 登录凭据缺失或过期：能自动重登时不给按钮，失败后才提示重新输入密码（客户端 errorView）
         if (!site.token) {
           fileContainer.innerHTML = '';
           filesEmpty.hidden = false;
+          const authState = state.siteStatus[site.id];
           $('#filesEmptyIcon').innerHTML = ICON_ALERT;
-          filesEmptyTitle.textContent = '无法加载此目录';
-          filesEmptyDesc.textContent = '此站点需要登录后才能查看该目录。';
-          filesEmptyActions.innerHTML = '<button type="button" class="btn-secondary" data-files-retry>重试</button><button type="button" class="btn-primary" data-files-signin>登录</button>';
+          if (authState && authState.result === 'relogin') {
+            filesEmptyTitle.textContent = '登录已过期，正在自动重新登录…';
+            filesEmptyDesc.textContent = '正在使用本机保存的登录信息连接此站点，请稍候。';
+            filesEmptyActions.innerHTML = '<button type="button" class="btn-secondary" disabled>正在重新登录</button>';
+          } else if (authState && authState.result === 'relogin-failed') {
+            filesEmptyTitle.textContent = '自动重新登录失败';
+            filesEmptyDesc.textContent = '保存的登录信息已无法使用（密码可能已更改）。请重新输入密码。';
+            filesEmptyActions.innerHTML = '<button type="button" class="btn-secondary" data-files-retry>重试</button><button type="button" class="btn-primary" data-files-signin>重新登录</button>';
+          } else {
+            filesEmptyTitle.textContent = '无法加载此目录';
+            filesEmptyDesc.textContent = '此站点需要登录后才能查看该目录。';
+            filesEmptyActions.innerHTML = '<button type="button" class="btn-secondary" data-files-retry>重试</button><button type="button" class="btn-primary" data-files-signin>登录</button>';
+          }
           return;
         }
 
@@ -3151,6 +3167,8 @@
           case 'user': return `${s.url} · 已登录：${s.user} · ${ROLE_LABEL.user} · ${lat}`;
           case 'guest': return `${s.url} · 以访客身份浏览 · ${lat}`;
           case 'need-login': return `${s.url} · 未登录`;
+          case 'relogin': return `${s.url} · 登录已过期，正在自动重新登录…`;
+          case 'relogin-failed': return `${s.url} · 自动重新登录失败，请重新输入密码`;
           case 'disabled': return `${s.url} · 账号 ${s.user} 已被禁用`;
           default: return s.url;
         }
@@ -3159,7 +3177,8 @@
       function renderSiteRow(s) {
         const isCurrent = s.id === state.activeSiteId;
         const st = state.siteStatus[s.id];
-        const needLogin = st && st.result === 'need-login';
+        const needLogin = st && (st.result === 'need-login' || st.result === 'relogin-failed');
+        const signInLabel = st && st.result === 'relogin-failed' ? '重新登录' : '登录';
         return `
           <div class="site-row">
             <span class="tile">${svgIcon('server', 18)}</span>
@@ -3171,7 +3190,7 @@
               <div class="setting-desc" style="margin-top:0; overflow-wrap:anywhere">${escapeHtml(siteStatusLine(s))}</div>
               <div class="site-actions">
                 <button type="button" class="mini-btn" data-site-test="${s.id}">测试</button>
-                ${needLogin ? `<button type="button" class="mini-btn" data-site-signin="${s.id}">登录</button>` : ''}
+                ${needLogin ? `<button type="button" class="mini-btn" data-site-signin="${s.id}">${signInLabel}</button>` : ''}
                 ${s.token ? `<button type="button" class="mini-btn" data-site-signout="${s.id}">登出</button>` : ''}
                 ${!isCurrent ? `<button type="button" class="mini-btn" data-site-switch="${s.id}">切换</button>` : ''}
                 <button type="button" class="mini-btn danger" data-site-del="${s.id}">删除</button>
@@ -3443,6 +3462,10 @@
           <button type="button" class="btn-secondary" id="btnSheetNewSite" style="width:100%">+ 添加新站点</button>`));
       }
       function openAddSiteForm() {
+        state.addSiteMode = 'account';
+        const saveNote = state.platform === 'web'
+          ? '网页版只在本次会话内保存登录信息；刷新页面后需要重新登录。'
+          : '登录信息保存在系统安全存储中（平台不支持时仅保留到本次运行）。登录过期后自动重新登录，不必再次输入密码；手动登出会删除保存的信息。';
         openSheet('添加 OpenList 站点', sheetFrame(`
           <div class="form-field">
             <label for="inpSiteName">站点名称 *</label>
@@ -3455,33 +3478,55 @@
             <span class="form-error" id="errSiteUrl" hidden>请输入以 http:// 或 https:// 开头的有效地址</span>
           </div>
           <div class="form-field">
-            <label for="inpSiteToken">访问令牌 (Token，可选)</label>
-            <input id="inpSiteToken" class="form-input" type="password" placeholder="ol_live_..." autocomplete="off" />
+            <label>登录方式</label>
+            <div class="segmented" role="tablist" aria-label="登录方式">
+              <button type="button" class="seg-btn active" data-login-mode="account" role="tab" aria-selected="true">账号密码（默认）</button>
+              <button type="button" class="seg-btn" data-login-mode="token" role="tab" aria-selected="false">访问令牌</button>
+            </div>
           </div>
-          <div class="form-field">
-            <label for="inpSiteUser">用户名（可选）</label>
-            <input id="inpSiteUser" class="form-input" type="text" placeholder="用于登录并获取 Token" autocapitalize="none" autocorrect="off" />
+          <div id="addSiteAccountFields">
+            <div class="form-field">
+              <label for="inpSiteUser">用户名 *</label>
+              <input id="inpSiteUser" class="form-input" type="text" placeholder="OpenList 账号" autocapitalize="none" autocorrect="off" />
+            </div>
+            <div class="form-field">
+              <label for="inpSitePass">密码 *</label>
+              <input id="inpSitePass" class="form-input" type="password" autocomplete="current-password" />
+            </div>
+            <p class="setting-desc" style="margin:0 0 var(--space-3)">${saveNote}</p>
           </div>
-          <div class="form-field">
-            <label for="inpSitePass">密码</label>
-            <input id="inpSitePass" class="form-input" type="password" autocomplete="off" />
-            <span class="form-error" id="errSiteForm" hidden></span>
-          </div>`, `
+          <div id="addSiteTokenFields" hidden>
+            <div class="form-field">
+              <label for="inpSiteToken">访问令牌 *</label>
+              <input id="inpSiteToken" class="form-input" type="password" placeholder="ol_live_..." autocomplete="off" />
+              <p class="setting-desc" style="margin:0">令牌失效后需要重新获取并填写，不能自动重新登录。</p>
+            </div>
+          </div>
+          <span class="form-error" id="errSiteForm" hidden></span>`, `
           <button type="button" class="btn-secondary" id="btnCancelAddSite" style="flex:1">取消</button>
           <button type="button" class="btn-primary" id="btnSaveAddSite" style="flex:1">保存并连接</button>`));
       }
 
       function openSignInSheet() {
-        openSheet('登录此站点', sheetFrame(`
+        const site = getActiveSite();
+        const st = site ? state.siteStatus[site.id] : null;
+        state.signInReason = st && st.result === 'relogin-failed' ? 'expired' : '';
+        const expired = state.signInReason === 'expired';
+        const saveNote = state.platform === 'web'
+          ? '网页版只在本次会话内保存登录信息；刷新页面后需要重新登录。'
+          : '登录信息保存在系统安全存储中（平台不支持时仅保留到本次运行），登录过期后会自动重新登录。';
+        openSheet(expired ? '重新登录此站点' : '登录此站点', sheetFrame(`
+          ${expired ? '<p class="setting-desc" style="margin:0 0 4px">登录已过期，无法用保存的登录信息自动恢复。请输入密码重新登录。</p>' : ''}
           <div class="form-field">
-            <label for="inpSignUser">用户名（可选）</label>
-            <input id="inpSignUser" class="form-input" type="text" autocapitalize="none" autocorrect="off" />
+            <label for="inpSignUser">用户名</label>
+            <input id="inpSignUser" class="form-input" type="text" value="${site ? escapeHtml(site.user || '') : ''}" placeholder="OpenList 账号" autocapitalize="none" autocorrect="off" />
           </div>
           <div class="form-field">
             <label for="inpSignPass">密码</label>
-            <input id="inpSignPass" class="form-input" type="password" autocomplete="off" />
+            <input id="inpSignPass" class="form-input" type="password" autocomplete="current-password" />
             <span class="form-error" id="errSignIn" hidden></span>
-          </div>`, `
+          </div>
+          <p class="setting-desc" style="margin:0">${saveNote}</p>`, `
           <button type="button" class="btn-secondary" id="btnCancelSheet" style="flex:1">取消</button>
           <button type="button" class="btn-primary" id="btnSignIn" style="flex:1">登录</button>`));
       }
@@ -4156,6 +4201,26 @@
       });
 
       /* Settings Events */
+      // 登录过期时自动用本机保存的账号密码重新登录；失败才让用户输入密码
+      function autoRelogin(s, opts) {
+        const fail = !!(opts && opts.fail);
+        state.siteStatus[s.id] = { result: 'relogin' };
+        renderSettings();
+        if (s.id === state.activeSiteId) renderFiles();
+        setTimeout(() => {
+          if (fail) {
+            state.siteStatus[s.id] = { result: 'relogin-failed' };
+            showToast(`${s.name}：自动重新登录失败，请重新输入密码`);
+          } else {
+            s.token = 'ol_login_' + Math.random().toString(16).slice(2, 8);
+            state.siteStatus[s.id] = { result: s.truth === 'guest' ? 'guest' : s.truth, latency: '19ms' };
+            showToast(`${s.name}：登录已过期，已自动重新登录`);
+          }
+          renderSettings();
+          if (s.id === state.activeSiteId) renderFiles();
+        }, 1200);
+      }
+
       // 真实连接测试：以当前用户请求 /api/me，判断能否登录（而不是只 ping）
       function runSiteTest(s) {
         state.siteStatus[s.id] = { checking: true };
@@ -4164,6 +4229,7 @@
           const latency = `${Math.floor(8 + Math.random() * 25)}ms`;
           let result = s.truth;
           if (result !== 'down' && !s.token && result !== 'guest') result = 'need-login';
+          if (result === 'need-login' && s.savedLogin) { autoRelogin(s); return; }
           state.siteStatus[s.id] = { result, latency, reason: 'net/http: fetch() failed' };
           renderSettings();
           if (s.id === state.activeSiteId) renderFiles();
@@ -4215,6 +4281,7 @@
           const s = state.sites.find((x) => x.id === signOutBtn.dataset.siteSignout);
           if (s) {
             s.token = '';
+            s.savedLogin = false;
             delete state.siteStatus[s.id];
             renderSettings();
             renderFiles();
@@ -4446,6 +4513,19 @@
       });
 
       sheetContent.addEventListener('click', (e) => {
+        const loginMode = e.target.closest('[data-login-mode]');
+        if (loginMode) {
+          state.addSiteMode = loginMode.dataset.loginMode;
+          $$('[data-login-mode]').forEach((b) => {
+            const on = b === loginMode;
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-selected', on ? 'true' : 'false');
+          });
+          $('#addSiteAccountFields').hidden = state.addSiteMode !== 'account';
+          $('#addSiteTokenFields').hidden = state.addSiteMode !== 'token';
+          $('#errSiteForm').hidden = true;
+          return;
+        }
         const pickSite = e.target.closest('[data-pick-site]');
         if (pickSite) {
           state.activeSiteId = pickSite.dataset.pickSite;
@@ -4500,11 +4580,13 @@
           site.token = 'ol_login_' + Math.random().toString(16).slice(2, 8);
           site.user = user || site.user || 'user';
           site.truth = 'user';
+          site.savedLogin = true;
+          state.signInReason = '';
           delete state.siteStatus[site.id];
           closeSheet();
           renderSettings();
           renderFiles();
-          showToast('登录成功');
+          showToast(state.platform === 'web' ? '登录成功（本次会话有效）' : '登录成功，已保存登录信息');
           return;
         }
         if (e.target.id === 'btnSheetNewSite') {
@@ -4516,25 +4598,37 @@
           return;
         }
         if (e.target.id === 'btnSaveAddSite') {
-          const nameEl = $('#inpSiteName');
-          const urlEl = $('#inpSiteUrl');
-          const tokenEl = $('#inpSiteToken');
-          const userVal = $('#inpSiteUser').value.trim();
-          const passVal = $('#inpSitePass').value;
-          const nameVal = nameEl.value.trim();
-          const urlVal = urlEl.value.trim();
+          const nameVal = $('#inpSiteName').value.trim();
+          const urlVal = $('#inpSiteUrl').value.trim();
+          const formErr = $('#errSiteForm');
+          const accountMode = state.addSiteMode !== 'token';
+          const userVal = accountMode ? $('#inpSiteUser').value.trim() : '';
+          const passVal = accountMode ? $('#inpSitePass').value : '';
+          const tokenVal = accountMode ? '' : $('#inpSiteToken').value.trim();
           $('#errSiteName').hidden = !!nameVal;
           const validUrl = /^https?:\/\/.+/.test(urlVal);
           $('#errSiteUrl').hidden = validUrl;
           if (!nameVal || !validUrl) return;
+          if (accountMode && (!userVal || !passVal)) {
+            formErr.hidden = false;
+            formErr.textContent = '请输入用户名和密码';
+            return;
+          }
+          if (!accountMode && !tokenVal) {
+            formErr.hidden = false;
+            formErr.textContent = '请输入访问令牌';
+            return;
+          }
+          formErr.hidden = true;
 
           const newSite = {
             id: 'site-' + Date.now(),
             name: nameVal,
             url: urlVal,
-            token: tokenEl.value.trim() || (userVal && passVal ? 'ol_login_' + Math.random().toString(16).slice(2, 8) : ''),
+            token: accountMode ? 'ol_login_' + Math.random().toString(16).slice(2, 8) : tokenVal,
+            savedLogin: accountMode,
             truth: 'user',
-            user: userVal,
+            user: userVal || (accountMode ? 'user' : ''),
             online: true,
             latency: '18ms',
             settings: createDefaultSiteSettings()
@@ -4545,7 +4639,7 @@
           closeSheet();
           if (state.activeTab === 'settings') renderSettings();
           else renderFiles();
-          showToast(`已连接 ${newSite.name}`);
+          showToast(accountMode ? `已连接 ${newSite.name}，登录信息已保存` : `已连接 ${newSite.name}`);
           return;
         }
         if (e.target.id === 'btnConfirmNewFolder') {
@@ -4919,8 +5013,18 @@
         sysNotifyOngoing = true;
         setTimeout(syncOngoingNotify, 400);
       }
-      // 首次启动：引导开启通知（不必等到第一个任务完成）。?perm= / ?tray= / ?quit= 演示时不重复弹出。
-      if (!state.notifyAsked && !permParam && bootParams.get('tray') !== '1' && bootParams.get('quit') !== '1') {
+      // 演示：?relogin=1 登录过期后自动重登；?relogin=failed 自动重登失败
+      const reloginParam = bootParams.get('relogin');
+      if (reloginParam) {
+        setActiveTab('settings');
+        const site = getActiveSite();
+        setTimeout(() => {
+          site.token = '';
+          autoRelogin(site, { fail: reloginParam === 'failed' });
+        }, 600);
+      }
+      // 首次启动：引导开启通知（不必等到第一个任务完成）。?perm= / ?tray= / ?quit= / ?relogin= 演示时不重复弹出。
+      if (!state.notifyAsked && !permParam && bootParams.get('tray') !== '1' && bootParams.get('quit') !== '1' && !reloginParam) {
         state.notifyAsked = true;
         setTimeout(() => openPermissionSheet([{ kind: 'notifications', detail: 'guide', target: '' }]), 500);
       }

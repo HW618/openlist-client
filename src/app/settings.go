@@ -98,6 +98,10 @@ func (a *App) sitesList(cx *core.Scope) core.Node {
 						return locales.SiteStatusLine(cx, s.URL, locales.SiteAuthGuest(cx)+" · "+lat)
 					case st.Auth == authNeedLogin:
 						return locales.SiteStatusLine(cx, s.URL, locales.SiteNeedLogin(cx))
+					case st.Auth == authRelogin:
+						return locales.SiteStatusLine(cx, s.URL, locales.SiteRelogin(cx))
+					case st.Auth == authReloginFailed:
+						return locales.SiteStatusLine(cx, s.URL, locales.SiteReloginFailed(cx))
 					case st.Auth == authDisabled:
 						return locales.SiteStatusLine(cx, s.URL, locales.SiteAccountDisabled(cx, st.User))
 					}
@@ -125,8 +129,15 @@ func (a *App) sitesList(cx *core.Scope) core.Node {
 						}},
 						core.View{Style: core.Style{Direction: core.Row, Gap: 6, AlignItems: core.AlignCenter, Wrap: core.Wrap}, Children: []core.Node{
 							small(locales.TestSite(cx), func() { a.testSite(site()) }, false),
-							core.Show{When: func() bool { st := a.status.Get()[id]; return st.Auth == authNeedLogin }, Then: func(cx *core.Scope) core.Node {
-								return small(locales.SignInAction(cx), func() {
+							core.Show{When: func() bool {
+								st := a.status.Get()[id]
+								return st.Auth == authNeedLogin || st.Auth == authReloginFailed
+							}, Then: func(cx *core.Scope) core.Node {
+								label := locales.SignInAction(cx)
+								if a.status.Get()[id].Auth == authReloginFailed {
+									label = locales.SignInAgainAction(cx)
+								}
+								return small(label, func() {
 									if !current() {
 										a.switchSite(id)
 									}

@@ -458,7 +458,7 @@ func (a *App) testSite(s store.Site) {
 		defer cancel()
 		t0 := time.Now()
 		u, err := c.Me(ctx)
-		return result{u, time.Since(t0), c.Token == ""}, err
+		return result{u, time.Since(t0), c.CurrentToken() == ""}, err
 	}, func(r result, err error) {
 		st := siteStatus{Latency: r.took, User: r.user.Username, Role: r.user.Role}
 		name := s.Name
@@ -474,11 +474,22 @@ func (a *App) testSite(s store.Site) {
 			st.Auth = authOK
 			a.toast(locales.ToastSiteAuthOk(a.cx, name, r.user.Username, lat))
 		case openlist.Unauthorized(err):
+			// A sign-in the app made by itself has already said how it went;
+			// the site is not simply asking for a login. The failure is
+			// remembered for a while, so testing the site again right after
+			// it does not call it a plain sign-in prompt.
+			if _, failed := a.reloginFailure(s.ID); failed || a.status.GetUntracked()[s.ID].Auth == authReloginFailed {
+				st.Auth = authReloginFailed
+				break
+			}
 			st.Auth = authNeedLogin
 			a.toast(locales.ToastSiteNeedLogin(a.cx, name))
 		default:
 			st = siteStatus{Failed: true, Err: errText(err)}
 			a.toast(locales.ToastSiteFailReason(a.cx, name, st.Err))
+		}
+		if err == nil {
+			st.RoleKnown = true
 		}
 		set(st)
 	})
@@ -493,18 +504,22 @@ func maps_status_clone(m map[string]siteStatus) map[string]siteStatus {
 }
 
 // addSite saves a site, signing in when an account is given, and makes it the
-// current one.
+// current one. The account is kept beside the token, so the app can sign in
+// again by itself when the token expires.
 func (a *App) addSite(name, rawURL, token, user, pass string, done func(error)) {
 	u, err := store.NormalizeURL(rawURL)
 	if err != nil {
 		done(err)
 		return
 	}
-	finish := func(tok string) {
+	finish := func(tok string, account *store.Account) {
 		id := store.NewID()
 		if tok != "" {
 			_ = a.secrets.Set(id, tok)
 			a.logins.Update(func(n int) int { return n + 1 })
+		}
+		if account != nil && a.accounts != nil {
+			_ = a.accounts.SetLogin(id, *account)
 		}
 		site := store.Site{ID: id, Name: strings.TrimSpace(name), URL: u}
 		a.cx.Batch(func() {
@@ -517,17 +532,18 @@ func (a *App) addSite(name, rawURL, token, user, pass string, done func(error)) 
 	}
 	token, user = strings.TrimSpace(token), strings.TrimSpace(user)
 	if token != "" || user == "" {
-		finish(token)
+		finish(token, nil)
 		return
 	}
-	c := &openlist.Client{BaseURL: u, HTTP: apiHTTP}
+	account := store.Account{User: user, Pass: pass}
+	c := &openlist.Client{BaseURL: u, HTTP: loginHTTP}
 	goPost(a.cx, func(ctx context.Context) (string, error) { return c.Login(ctx, user, pass) },
 		func(tok string, err error) {
 			if err != nil {
 				done(err)
 				return
 			}
-			finish(tok)
+			finish(tok, &account)
 		})
 }
 
@@ -538,11 +554,16 @@ func (a *App) signedIn(id string) bool {
 	return ok && tok != ""
 }
 
-// signOut deletes the login kept for a site. It is the only thing that does,
-// short of removing the site: a token that stops working, a restart and a
-// closed app leave it where it is.
+// signOut deletes the login kept for a site: its token and the account the
+// app would otherwise sign in with. It is the only thing that does, short of
+// removing the site: a token that stops working, a restart and a closed app
+// leave it where it is.
 func (a *App) signOut(s store.Site) {
 	_ = a.secrets.Remove(s.ID)
+	if a.accounts != nil {
+		_ = a.accounts.RemoveLogin(s.ID)
+	}
+	a.forgetRelogin(s.ID)
 	a.cx.Batch(func() {
 		a.logins.Update(func(n int) int { return n + 1 })
 		m := maps_status_clone(a.status.GetUntracked())
@@ -556,7 +577,8 @@ func (a *App) signOut(s store.Site) {
 	a.toast(locales.ToastSignedOut(a.cx, s.Name))
 }
 
-// signIn gets a token for the current site with an account.
+// signIn gets a token for the current site with an account, and keeps the
+// account for signing in again when the token expires.
 func (a *App) signIn(user, pass string, done func(error)) {
 	s, ok := a.site()
 	if !ok {
@@ -565,8 +587,9 @@ func (a *App) signIn(user, pass string, done func(error)) {
 		}
 		return
 	}
-	c := &openlist.Client{BaseURL: s.URL, HTTP: apiHTTP}
+	c := &openlist.Client{BaseURL: s.URL, HTTP: loginHTTP}
 	user = strings.TrimSpace(user)
+	account := store.Account{User: user, Pass: pass}
 	goPost(a.cx, func(ctx context.Context) (string, error) {
 		tok, err := c.Login(ctx, user, pass)
 		if err == nil && tok == "" {
@@ -582,9 +605,20 @@ func (a *App) signIn(user, pass string, done func(error)) {
 				return
 			}
 			_ = a.secrets.Set(s.ID, tok)
-			a.logins.Update(func(n int) int { return n + 1 })
-			a.syncClients()
-			a.closeSheet()
+			if a.accounts != nil {
+				_ = a.accounts.SetLogin(s.ID, account)
+			}
+			a.forgetRelogin(s.ID)
+			a.cx.Batch(func() {
+				// A sign-in the user made settles what the last test said of
+				// the site, including an automatic sign-in that failed.
+				m := maps_status_clone(a.status.GetUntracked())
+				delete(m, s.ID)
+				a.status.Set(m)
+				a.logins.Update(func(n int) int { return n + 1 })
+				a.syncClients()
+				a.closeSheet()
+			})
 			a.listing.Refetch()
 			if a.tab.GetUntracked() == tabTransfers || a.prefs.GetUntracked().NotifyMaster() {
 				a.pollOffline()
@@ -594,4 +628,176 @@ func (a *App) signIn(user, pass string, done func(error)) {
 				done(nil)
 			}
 		})
+}
+
+// reloginTimeout bounds signing in again by itself.
+const reloginTimeout = 20 * time.Second
+
+// reloginReuse is how long a token a sign-in just returned is used for the
+// requests that meet the old one, and how long a token the site refuses right
+// after issuing it stops the app from signing in again: a wave of refused
+// requests shares one sign-in instead of making one each.
+const reloginReuse = 5 * time.Second
+
+// reloginBackoff is how long a failed sign-in is left alone, so a site that
+// says the password is wrong, or limits sign-ins, is not tried on every
+// request.
+const reloginBackoff = 30 * time.Second
+
+// errNoSavedLogin says the app keeps no account for a site, so a rejected
+// token means the user has to sign in.
+var errNoSavedLogin = errors.New("no saved login")
+
+// errTokenRefused says the site refused the token its own sign-in just
+// returned, which signing in again cannot mend, as when several servers behind
+// one address do not share their tokens.
+var errTokenRefused = errors.New("the site refused the token it issued")
+
+// reloginCall is a sign-in in flight that asks for a site, which every other
+// request that meets the same expired token waits for.
+type reloginCall struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
+// reloginRecord is how a sign-in by itself went.
+type reloginRecord struct {
+	at    time.Time
+	token string // the token it returned, when it worked
+	err   error  // why it failed
+}
+
+// forgetRelogin drops what the last sign-in by itself said of a site, as a
+// sign-in the user made settles it, and a new one may be tried at once.
+func (a *App) forgetRelogin(id string) {
+	a.reloginMu.Lock()
+	delete(a.reloginLast, id)
+	a.reloginMu.Unlock()
+}
+
+// reloginFailure says why the last sign-in by itself failed, while that answer
+// still stands and the app is not trying again.
+func (a *App) reloginFailure(id string) (error, bool) {
+	a.reloginMu.Lock()
+	defer a.reloginMu.Unlock()
+	last, ok := a.reloginLast[id]
+	if !ok || last.err == nil || time.Since(last.at) >= reloginBackoff {
+		return nil, false
+	}
+	return last.err, true
+}
+
+// relogin signs in to a site with the account kept for it, once for all the
+// requests that ask at the same time, and returns the new token. rejected is
+// the token the request that asks used. It runs off the engine's goroutine,
+// inside a request that met an expired token.
+func (a *App) relogin(ctx context.Context, s store.Site, rejected string) (string, error) {
+	acct, ok := a.savedLogin(s.ID)
+	if !ok {
+		return "", errNoSavedLogin
+	}
+
+	a.reloginMu.Lock()
+	if call := a.relogins[s.ID]; call != nil {
+		a.reloginMu.Unlock()
+		select {
+		case <-call.done:
+			return call.token, call.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if last, ok := a.reloginLast[s.ID]; ok {
+		since := time.Since(last.at)
+		if last.err != nil && since < reloginBackoff {
+			a.reloginMu.Unlock()
+			return "", last.err
+		}
+		if last.err == nil && last.token != "" && since < reloginReuse {
+			// A sign-in just returned this token. A request that still has
+			// the old one uses it; one the site refuses with it cannot be
+			// mended by signing in again.
+			tok := last.token
+			a.reloginMu.Unlock()
+			if rejected == tok {
+				return "", errTokenRefused
+			}
+			return tok, nil
+		}
+	}
+	// Another request may have signed in while this one was in flight or
+	// before it asked: use the token kept for the site rather than signing in
+	// for a second time.
+	if tok, ok := a.secrets.Get(s.ID); ok && tok != "" && tok != rejected {
+		a.reloginMu.Unlock()
+		return tok, nil
+	}
+	call := &reloginCall{done: make(chan struct{})}
+	a.relogins[s.ID] = call
+	a.reloginMu.Unlock()
+
+	a.cx.Post(func() {
+		m := maps_status_clone(a.status.GetUntracked())
+		st := m[s.ID]
+		st.Auth = authRelogin
+		m[s.ID] = st
+		a.status.Set(m)
+	})
+
+	// The request that met the expired token may be cancelled as the screen
+	// moves on; the sign-in still finishes, so the next request finds the
+	// token renewed.
+	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reloginTimeout)
+	defer cancel()
+	login := &openlist.Client{BaseURL: s.URL, HTTP: loginHTTP}
+	tok, err := login.Login(lctx, acct.User, acct.Pass)
+	if err == nil && tok == "" {
+		err = errors.New("server returned an empty token")
+	}
+
+	var st siteStatus
+	if err == nil {
+		_ = a.secrets.Set(s.ID, tok)
+		c := a.clientFor(s)
+		a.mu.Lock()
+		a.clients[s.ID] = c
+		a.mu.Unlock()
+		fresh := &openlist.Client{BaseURL: s.URL, Token: tok, HTTP: apiHTTP}
+		t0 := time.Now()
+		if u, uerr := fresh.Me(lctx); uerr == nil {
+			st = siteStatus{Latency: time.Since(t0), User: u.Username, Role: u.Role, Auth: authOK, RoleKnown: true}
+			if u.Disabled {
+				st.Auth = authDisabled
+			}
+		}
+	}
+
+	call.token, call.err = tok, err
+	a.reloginMu.Lock()
+	delete(a.relogins, s.ID)
+	a.reloginLast[s.ID] = reloginRecord{at: time.Now(), token: tok, err: err}
+	a.reloginMu.Unlock()
+	close(call.done)
+
+	a.cx.Post(func() {
+		m := maps_status_clone(a.status.GetUntracked())
+		if err != nil {
+			st := m[s.ID]
+			st.Auth = authReloginFailed
+			m[s.ID] = st
+			a.status.Set(m)
+			a.toast(locales.ToastReloginFailed(a.cx, s.Name))
+			return
+		}
+		if st.Auth == authUnknown {
+			delete(m, s.ID)
+		} else {
+			m[s.ID] = st
+		}
+		a.status.Set(m)
+		a.toast(locales.ToastReloginDone(a.cx, s.Name))
+		a.listing.Refetch()
+	})
+	return tok, err
 }

@@ -101,6 +101,8 @@ var Parameters = map[string][]string{
 	"ToastSiteAuthOk":             {"name", "user", "latency"},
 	"ToastSiteGuest":              {"name", "latency"},
 	"ToastSiteNeedLogin":          {"name"},
+	"ToastReloginDone":            {"name"},
+	"ToastReloginFailed":          {"name"},
 	"ToastSiteDisabled":           {"name", "user"},
 	"ToastSiteFailReason":         {"name", "reason"},
 	"SiteStatusLine":              {"url", "status"},
@@ -173,6 +175,8 @@ type Translation struct {
 	ToastSiteAuthOk             func(name string, user string, latency string) string
 	ToastSiteGuest              func(name string, latency string) string
 	ToastSiteNeedLogin          func(name string) string
+	ToastReloginDone            func(name string) string
+	ToastReloginFailed          func(name string) string
 	ToastSiteDisabled           func(name string, user string) string
 	ToastSiteFailReason         func(name string, reason string) string
 	SiteStatusLine              func(url string, status string) string
@@ -270,6 +274,13 @@ const (
 	textAddNewSite
 	textAddSiteTitle
 	textSignInTitle
+	textSignInExpiredTitle
+	textSignInUserLabel
+	textSignInPassLabel
+	textSignInExpiredHint
+	textLoginModeLabel
+	textLoginModeAccount
+	textLoginModeToken
 	textSiteNameLabel
 	textSiteNamePlaceholder
 	textSiteNameError
@@ -278,9 +289,14 @@ const (
 	textSiteUrlError
 	textSiteTokenLabel
 	textSiteTokenPlaceholder
+	textSiteTokenNote
 	textSiteUserLabel
 	textSiteUserPlaceholder
 	textSitePassLabel
+	textSiteAccountRequired
+	textSiteTokenRequired
+	textSiteAccountNote
+	textSiteAccountNoteWeb
 	textSaveAndConnect
 	textCancel
 	textSiteCurrentTag
@@ -455,6 +471,14 @@ const (
 	textSiteRoleGuest
 	textSiteAuthGuest
 	textSiteNeedLogin
+	textSiteRelogin
+	textSiteReloginFailed
+	textSignInAgainAction
+	textFilesReloginTitle
+	textFilesReloginDesc
+	textFilesReloginButton
+	textFilesReloginFailedTitle
+	textFilesReloginFailedDesc
 	textSiteUnreachable
 	textTransferBannerProgressHeading
 	textTransferBannerSummaryHeading
@@ -562,6 +586,13 @@ var keyOfText = [numTexts]string{
 	"addNewSite",
 	"addSiteTitle",
 	"signInTitle",
+	"signInExpiredTitle",
+	"signInUserLabel",
+	"signInPassLabel",
+	"signInExpiredHint",
+	"loginModeLabel",
+	"loginModeAccount",
+	"loginModeToken",
 	"siteNameLabel",
 	"siteNamePlaceholder",
 	"siteNameError",
@@ -570,9 +601,14 @@ var keyOfText = [numTexts]string{
 	"siteUrlError",
 	"siteTokenLabel",
 	"siteTokenPlaceholder",
+	"siteTokenNote",
 	"siteUserLabel",
 	"siteUserPlaceholder",
 	"sitePassLabel",
+	"siteAccountRequired",
+	"siteTokenRequired",
+	"siteAccountNote",
+	"siteAccountNoteWeb",
 	"saveAndConnect",
 	"cancel",
 	"siteCurrentTag",
@@ -747,6 +783,14 @@ var keyOfText = [numTexts]string{
 	"siteRoleGuest",
 	"siteAuthGuest",
 	"siteNeedLogin",
+	"siteRelogin",
+	"siteReloginFailed",
+	"signInAgainAction",
+	"filesReloginTitle",
+	"filesReloginDesc",
+	"filesReloginButton",
+	"filesReloginFailedTitle",
+	"filesReloginFailedDesc",
 	"siteUnreachable",
 	"transferBannerProgressHeading",
 	"transferBannerSummaryHeading",
@@ -852,17 +896,29 @@ var textsEn = i18n.NewTexts(""+
 	"+ Add new site"+
 	"Add OpenList site"+
 	"Sign in to this site"+
+	"Sign in to this site again"+
+	"Username"+
+	"Password"+
+	"The sign-in expired, and the saved login could not renew it. Enter your password to continue."+
+	"Sign-in method"+
+	"Username & password (default)"+
+	"Access token"+
 	"Site name *"+
 	"For example: Studio server"+
 	"Enter a site name"+
 	"Server address *"+
 	"https://pan.example.com"+
 	"Enter a valid address starting with http:// or https://"+
-	"Access token (optional)"+
+	"Access token *"+
 	"ol_live_..."+
-	"Username (optional)"+
-	"Used to sign in and get a token"+
-	"Password"+
+	"A token that expires has to be replaced here by hand; the app cannot sign in again with it."+
+	"Username *"+
+	"OpenList account"+
+	"Password *"+
+	"Enter the username and password"+
+	"Enter the access token"+
+	"The login is kept in the system's secure store, or until the app closes where there is none. When it expires the app signs in again, so you need not type the password; Sign out deletes it."+
+	"The web app keeps the login for this session only; reloading the page signs you out."+
 	"Save and connect"+
 	"Cancel"+
 	"Current"+
@@ -1037,6 +1093,14 @@ var textsEn = i18n.NewTexts(""+
 	"Guest"+
 	"Browsing as a guest"+
 	"Not signed in"+
+	"The sign-in expired; signing in again…"+
+	"Automatic sign-in failed; enter the password again"+
+	"Sign in again"+
+	"The sign-in expired; signing in again…"+
+	"The app is using the login saved on this device to reconnect. One moment."+
+	"Signing in again"+
+	"Automatic sign-in failed"+
+	"The saved login no longer works, perhaps because the password changed. Enter the password to sign in again."+
 	"Can't connect"+
 	"OpenList Client · Transfer progress"+
 	"OpenList Client · Transfer summary"+
@@ -1139,17 +1203,29 @@ var textsEn = i18n.NewTexts(""+
 		14,
 		17,
 		20,
+		26,
+		8,
+		8,
+		93,
+		14,
+		29,
+		12,
 		11,
 		26,
 		17,
 		16,
 		23,
 		55,
-		23,
+		14,
 		11,
-		19,
+		91,
+		10,
+		16,
+		10,
 		31,
-		8,
+		22,
+		188,
+		84,
 		16,
 		6,
 		7,
@@ -1324,6 +1400,14 @@ var textsEn = i18n.NewTexts(""+
 		5,
 		19,
 		13,
+		40,
+		50,
+		13,
+		40,
+		73,
+		16,
+		24,
+		107,
 		13,
 		36,
 		35,
@@ -1429,17 +1513,29 @@ var textsZhHans = i18n.NewTexts(""+
 	"+ 添加新站点"+
 	"添加 OpenList 站点"+
 	"登录此站点"+
+	"重新登录此站点"+
+	"用户名"+
+	"密码"+
+	"登录已过期，无法用保存的登录信息自动恢复。请输入密码重新登录。"+
+	"登录方式"+
+	"账号密码（默认）"+
+	"访问令牌"+
 	"站点名称 *"+
 	"例如：工作室服务器"+
 	"请输入站点名称"+
 	"服务器地址 *"+
 	"https://pan.example.com"+
 	"请输入以 http:// 或 https:// 开头的有效地址"+
-	"访问令牌 (Token，可选)"+
+	"访问令牌 *"+
 	"ol_live_..."+
-	"用户名（可选）"+
-	"用于登录并获取 Token"+
-	"密码"+
+	"令牌失效后需要重新获取并填写，不能自动重新登录。"+
+	"用户名 *"+
+	"OpenList 账号"+
+	"密码 *"+
+	"请输入用户名和密码"+
+	"请输入访问令牌"+
+	"登录信息保存在系统安全存储中（平台不支持时仅保留到本次运行）。登录过期后自动重新登录，不必再次输入密码；手动登出会删除保存的信息。"+
+	"网页版只在本次会话内保存登录信息；刷新页面后需要重新登录。"+
 	"保存并连接"+
 	"取消"+
 	"当前"+
@@ -1614,6 +1710,14 @@ var textsZhHans = i18n.NewTexts(""+
 	"访客"+
 	"以访客身份浏览"+
 	"未登录"+
+	"登录已过期，正在自动重新登录…"+
+	"自动重新登录失败，请重新输入密码"+
+	"重新登录"+
+	"登录已过期，正在自动重新登录…"+
+	"正在使用本机保存的登录信息连接此站点，请稍候。"+
+	"正在重新登录"+
+	"自动重新登录失败"+
+	"保存的登录信息已无法使用（密码可能已更改）。请重新输入密码。"+
 	"无法连接"+
 	"OpenList Client · 传输进度"+
 	"OpenList Client · 传输汇总"+
@@ -1716,17 +1820,29 @@ var textsZhHans = i18n.NewTexts(""+
 		17,
 		22,
 		15,
+		21,
+		9,
+		6,
+		93,
+		12,
+		24,
+		12,
 		14,
 		27,
 		21,
 		17,
 		23,
 		55,
-		29,
+		14,
 		11,
-		21,
+		72,
+		11,
+		15,
+		8,
 		27,
-		6,
+		21,
+		195,
+		87,
 		15,
 		6,
 		6,
@@ -1901,6 +2017,14 @@ var textsZhHans = i18n.NewTexts(""+
 		6,
 		21,
 		9,
+		45,
+		48,
+		12,
+		45,
+		69,
+		18,
+		24,
+		90,
 		12,
 		31,
 		31,
@@ -2144,6 +2268,12 @@ func Supply(lang string, t Translation) {
 	}
 	if t.ToastSiteNeedLogin != nil {
 		s.ToastSiteNeedLogin = t.ToastSiteNeedLogin
+	}
+	if t.ToastReloginDone != nil {
+		s.ToastReloginDone = t.ToastReloginDone
+	}
+	if t.ToastReloginFailed != nil {
+		s.ToastReloginFailed = t.ToastReloginFailed
 	}
 	if t.ToastSiteDisabled != nil {
 		s.ToastSiteDisabled = t.ToastSiteDisabled
@@ -3398,6 +3528,55 @@ func SignInTitle(cx *core.Scope) string { return For(cx).SignInTitle() }
 // SignInTitle is the package's SignInTitle in the language of msgs.
 func (msgs Messages) SignInTitle() string { return msgs.text(textSignInTitle) }
 
+// SignInExpiredTitle says "Sign in to this site again"
+// in the language the app shows under cx.
+func SignInExpiredTitle(cx *core.Scope) string { return For(cx).SignInExpiredTitle() }
+
+// SignInExpiredTitle is the package's SignInExpiredTitle in the language of msgs.
+func (msgs Messages) SignInExpiredTitle() string { return msgs.text(textSignInExpiredTitle) }
+
+// SignInUserLabel says "Username"
+// in the language the app shows under cx.
+func SignInUserLabel(cx *core.Scope) string { return For(cx).SignInUserLabel() }
+
+// SignInUserLabel is the package's SignInUserLabel in the language of msgs.
+func (msgs Messages) SignInUserLabel() string { return msgs.text(textSignInUserLabel) }
+
+// SignInPassLabel says "Password"
+// in the language the app shows under cx.
+func SignInPassLabel(cx *core.Scope) string { return For(cx).SignInPassLabel() }
+
+// SignInPassLabel is the package's SignInPassLabel in the language of msgs.
+func (msgs Messages) SignInPassLabel() string { return msgs.text(textSignInPassLabel) }
+
+// SignInExpiredHint says "The sign-in expired, and the saved login could not renew it. Enter your password to continue."
+// in the language the app shows under cx.
+func SignInExpiredHint(cx *core.Scope) string { return For(cx).SignInExpiredHint() }
+
+// SignInExpiredHint is the package's SignInExpiredHint in the language of msgs.
+func (msgs Messages) SignInExpiredHint() string { return msgs.text(textSignInExpiredHint) }
+
+// LoginModeLabel says "Sign-in method"
+// in the language the app shows under cx.
+func LoginModeLabel(cx *core.Scope) string { return For(cx).LoginModeLabel() }
+
+// LoginModeLabel is the package's LoginModeLabel in the language of msgs.
+func (msgs Messages) LoginModeLabel() string { return msgs.text(textLoginModeLabel) }
+
+// LoginModeAccount says "Username & password (default)"
+// in the language the app shows under cx.
+func LoginModeAccount(cx *core.Scope) string { return For(cx).LoginModeAccount() }
+
+// LoginModeAccount is the package's LoginModeAccount in the language of msgs.
+func (msgs Messages) LoginModeAccount() string { return msgs.text(textLoginModeAccount) }
+
+// LoginModeToken says "Access token"
+// in the language the app shows under cx.
+func LoginModeToken(cx *core.Scope) string { return For(cx).LoginModeToken() }
+
+// LoginModeToken is the package's LoginModeToken in the language of msgs.
+func (msgs Messages) LoginModeToken() string { return msgs.text(textLoginModeToken) }
+
 // SiteNameLabel says "Site name *"
 // in the language the app shows under cx.
 func SiteNameLabel(cx *core.Scope) string { return For(cx).SiteNameLabel() }
@@ -3440,7 +3619,7 @@ func SiteUrlError(cx *core.Scope) string { return For(cx).SiteUrlError() }
 // SiteUrlError is the package's SiteUrlError in the language of msgs.
 func (msgs Messages) SiteUrlError() string { return msgs.text(textSiteUrlError) }
 
-// SiteTokenLabel says "Access token (optional)"
+// SiteTokenLabel says "Access token *"
 // in the language the app shows under cx.
 func SiteTokenLabel(cx *core.Scope) string { return For(cx).SiteTokenLabel() }
 
@@ -3454,26 +3633,61 @@ func SiteTokenPlaceholder(cx *core.Scope) string { return For(cx).SiteTokenPlace
 // SiteTokenPlaceholder is the package's SiteTokenPlaceholder in the language of msgs.
 func (msgs Messages) SiteTokenPlaceholder() string { return msgs.text(textSiteTokenPlaceholder) }
 
-// SiteUserLabel says "Username (optional)"
+// SiteTokenNote says "A token that expires has to be replaced here by hand; the app cannot sign in again with it."
+// in the language the app shows under cx.
+func SiteTokenNote(cx *core.Scope) string { return For(cx).SiteTokenNote() }
+
+// SiteTokenNote is the package's SiteTokenNote in the language of msgs.
+func (msgs Messages) SiteTokenNote() string { return msgs.text(textSiteTokenNote) }
+
+// SiteUserLabel says "Username *"
 // in the language the app shows under cx.
 func SiteUserLabel(cx *core.Scope) string { return For(cx).SiteUserLabel() }
 
 // SiteUserLabel is the package's SiteUserLabel in the language of msgs.
 func (msgs Messages) SiteUserLabel() string { return msgs.text(textSiteUserLabel) }
 
-// SiteUserPlaceholder says "Used to sign in and get a token"
+// SiteUserPlaceholder says "OpenList account"
 // in the language the app shows under cx.
 func SiteUserPlaceholder(cx *core.Scope) string { return For(cx).SiteUserPlaceholder() }
 
 // SiteUserPlaceholder is the package's SiteUserPlaceholder in the language of msgs.
 func (msgs Messages) SiteUserPlaceholder() string { return msgs.text(textSiteUserPlaceholder) }
 
-// SitePassLabel says "Password"
+// SitePassLabel says "Password *"
 // in the language the app shows under cx.
 func SitePassLabel(cx *core.Scope) string { return For(cx).SitePassLabel() }
 
 // SitePassLabel is the package's SitePassLabel in the language of msgs.
 func (msgs Messages) SitePassLabel() string { return msgs.text(textSitePassLabel) }
+
+// SiteAccountRequired says "Enter the username and password"
+// in the language the app shows under cx.
+func SiteAccountRequired(cx *core.Scope) string { return For(cx).SiteAccountRequired() }
+
+// SiteAccountRequired is the package's SiteAccountRequired in the language of msgs.
+func (msgs Messages) SiteAccountRequired() string { return msgs.text(textSiteAccountRequired) }
+
+// SiteTokenRequired says "Enter the access token"
+// in the language the app shows under cx.
+func SiteTokenRequired(cx *core.Scope) string { return For(cx).SiteTokenRequired() }
+
+// SiteTokenRequired is the package's SiteTokenRequired in the language of msgs.
+func (msgs Messages) SiteTokenRequired() string { return msgs.text(textSiteTokenRequired) }
+
+// SiteAccountNote says "The login is kept in the system's secure store, or until the app closes where there is none. When it expires the app signs in again, so you need not type the password; Sign out deletes it."
+// in the language the app shows under cx.
+func SiteAccountNote(cx *core.Scope) string { return For(cx).SiteAccountNote() }
+
+// SiteAccountNote is the package's SiteAccountNote in the language of msgs.
+func (msgs Messages) SiteAccountNote() string { return msgs.text(textSiteAccountNote) }
+
+// SiteAccountNoteWeb says "The web app keeps the login for this session only; reloading the page signs you out."
+// in the language the app shows under cx.
+func SiteAccountNoteWeb(cx *core.Scope) string { return For(cx).SiteAccountNoteWeb() }
+
+// SiteAccountNoteWeb is the package's SiteAccountNoteWeb in the language of msgs.
+func (msgs Messages) SiteAccountNoteWeb() string { return msgs.text(textSiteAccountNoteWeb) }
 
 // SaveAndConnect says "Save and connect"
 // in the language the app shows under cx.
@@ -5514,6 +5728,62 @@ func SiteNeedLogin(cx *core.Scope) string { return For(cx).SiteNeedLogin() }
 // SiteNeedLogin is the package's SiteNeedLogin in the language of msgs.
 func (msgs Messages) SiteNeedLogin() string { return msgs.text(textSiteNeedLogin) }
 
+// SiteRelogin says "The sign-in expired; signing in again…"
+// in the language the app shows under cx.
+func SiteRelogin(cx *core.Scope) string { return For(cx).SiteRelogin() }
+
+// SiteRelogin is the package's SiteRelogin in the language of msgs.
+func (msgs Messages) SiteRelogin() string { return msgs.text(textSiteRelogin) }
+
+// SiteReloginFailed says "Automatic sign-in failed; enter the password again"
+// in the language the app shows under cx.
+func SiteReloginFailed(cx *core.Scope) string { return For(cx).SiteReloginFailed() }
+
+// SiteReloginFailed is the package's SiteReloginFailed in the language of msgs.
+func (msgs Messages) SiteReloginFailed() string { return msgs.text(textSiteReloginFailed) }
+
+// SignInAgainAction says "Sign in again"
+// in the language the app shows under cx.
+func SignInAgainAction(cx *core.Scope) string { return For(cx).SignInAgainAction() }
+
+// SignInAgainAction is the package's SignInAgainAction in the language of msgs.
+func (msgs Messages) SignInAgainAction() string { return msgs.text(textSignInAgainAction) }
+
+// FilesReloginTitle says "The sign-in expired; signing in again…"
+// in the language the app shows under cx.
+func FilesReloginTitle(cx *core.Scope) string { return For(cx).FilesReloginTitle() }
+
+// FilesReloginTitle is the package's FilesReloginTitle in the language of msgs.
+func (msgs Messages) FilesReloginTitle() string { return msgs.text(textFilesReloginTitle) }
+
+// FilesReloginDesc says "The app is using the login saved on this device to reconnect. One moment."
+// in the language the app shows under cx.
+func FilesReloginDesc(cx *core.Scope) string { return For(cx).FilesReloginDesc() }
+
+// FilesReloginDesc is the package's FilesReloginDesc in the language of msgs.
+func (msgs Messages) FilesReloginDesc() string { return msgs.text(textFilesReloginDesc) }
+
+// FilesReloginButton says "Signing in again"
+// in the language the app shows under cx.
+func FilesReloginButton(cx *core.Scope) string { return For(cx).FilesReloginButton() }
+
+// FilesReloginButton is the package's FilesReloginButton in the language of msgs.
+func (msgs Messages) FilesReloginButton() string { return msgs.text(textFilesReloginButton) }
+
+// FilesReloginFailedTitle says "Automatic sign-in failed"
+// in the language the app shows under cx.
+func FilesReloginFailedTitle(cx *core.Scope) string { return For(cx).FilesReloginFailedTitle() }
+
+// FilesReloginFailedTitle is the package's FilesReloginFailedTitle in the language of msgs.
+func (msgs Messages) FilesReloginFailedTitle() string { return msgs.text(textFilesReloginFailedTitle) }
+
+// FilesReloginFailedDesc says "The saved login no longer works, perhaps because the password changed. Enter the password to sign in again."
+// in the language the app shows under cx.
+func FilesReloginFailedDesc(cx *core.Scope) string { return For(cx).FilesReloginFailedDesc() }
+
+// FilesReloginFailedDesc is the package's FilesReloginFailedDesc in the language of msgs.
+func (msgs Messages) FilesReloginFailedDesc() string { return msgs.text(textFilesReloginFailedDesc) }
+
 // SiteAccountDisabled says "Account {user} is disabled"
 // in the language the app shows under cx.
 func SiteAccountDisabled(cx *core.Scope, user string) string {
@@ -5611,6 +5881,50 @@ func (msgs Messages) ToastSiteNeedLogin(name string) string {
 			return msgs.arg(name) + ": not signed in, or the sign-in expired. Sign in again."
 		case "zh-Hans":
 			return name + "：未登录或登录已过期，请重新登录"
+		}
+	}
+}
+
+// ToastReloginDone says "{name}: the sign-in expired and the app signed in again"
+// in the language the app shows under cx.
+func ToastReloginDone(cx *core.Scope, name string) string { return For(cx).ToastReloginDone(name) }
+
+// ToastReloginDone is the package's ToastReloginDone in the language of msgs.
+func (msgs Messages) ToastReloginDone(name string) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastReloginDone(name))
+	}
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if f := supplied[lang].ToastReloginDone; f != nil {
+			return f(name)
+		}
+		switch lang {
+		case "", "en":
+			return msgs.arg(name) + ": the sign-in expired and the app signed in again"
+		case "zh-Hans":
+			return name + "：登录已过期，已自动重新登录"
+		}
+	}
+}
+
+// ToastReloginFailed says "{name}: automatic sign-in failed. Enter the password."
+// in the language the app shows under cx.
+func ToastReloginFailed(cx *core.Scope, name string) string { return For(cx).ToastReloginFailed(name) }
+
+// ToastReloginFailed is the package's ToastReloginFailed in the language of msgs.
+func (msgs Messages) ToastReloginFailed(name string) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastReloginFailed(name))
+	}
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if f := supplied[lang].ToastReloginFailed; f != nil {
+			return f(name)
+		}
+		switch lang {
+		case "", "en":
+			return msgs.arg(name) + ": automatic sign-in failed. Enter the password."
+		case "zh-Hans":
+			return name + "：自动重新登录失败，请重新输入密码"
 		}
 	}
 }

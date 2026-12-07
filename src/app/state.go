@@ -133,12 +133,12 @@ type previewData struct {
 
 // transferBannerState is the inline notice shown inside the Transfers page.
 type transferBannerState struct {
-	Visible      bool
-	Ongoing      bool
-	Heading      string
-	Status       string
-	Title        string
-	Body         string
+	Visible bool
+	Ongoing bool
+	Heading string
+	Status  string
+	Title   string
+	Body    string
 	// Progress is 0–100 for ui.Progress (not the Live Activity 0–1 fraction).
 	Progress     float32
 	ShowProgress bool
@@ -155,6 +155,9 @@ type siteStatus struct {
 	Auth authState
 	User string
 	Role int
+	// RoleKnown says Role is what the site said, not its zero value: the app
+	// skips the admin-only offline tasks for an account it knows is no admin.
+	RoleKnown bool
 }
 
 // authState is how the account of a site is received by the site.
@@ -169,6 +172,12 @@ const (
 	// authNeedLogin is a site that wants a sign-in the app has not got, or no
 	// longer has, as a token expires.
 	authNeedLogin
+	// authRelogin is a site the app is signing in to again by itself, with
+	// the account it keeps.
+	authRelogin
+	// authReloginFailed is a site where that sign-in failed, as when the
+	// password has changed since; the user has to enter it.
+	authReloginFailed
 	// authDisabled is an account the site has turned off.
 	authDisabled
 )
@@ -176,11 +185,34 @@ const (
 // apiHTTP is the client API calls go through: calls end instead of hanging.
 var apiHTTP = &http.Client{Timeout: 30 * time.Second, CheckRedirect: openlist.CheckRedirect}
 
+// loginHTTP is the client sign-ins go through: unlike apiHTTP it does not
+// follow a redirect to another host, so a password only reaches the site it
+// was entered for.
+var loginHTTP = &http.Client{Timeout: 30 * time.Second, CheckRedirect: sameHostRedirect}
+
+// sameHostRedirect stops a sign-in from being sent anywhere but its site.
+func sameHostRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("openlist: too many redirects")
+	}
+	first := via[0].URL
+	if !strings.EqualFold(req.URL.Host, first.Host) {
+		return errors.New("openlist: a sign-in redirect to another host is refused")
+	}
+	if strings.EqualFold(first.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return errors.New("openlist: a sign-in redirect to http is refused")
+	}
+	return nil
+}
+
 // App is the state of the whole app.
 type App struct {
 	cx      *core.Scope
 	secrets store.Secrets
-	toaster *ui.Toaster
+	// accounts is secrets when it keeps the account of a site too, for
+	// signing in again when a token expires.
+	accounts store.Logins
+	toaster  *ui.Toaster
 
 	tab *core.Signal[int]
 
@@ -239,7 +271,7 @@ type App struct {
 	filter             *core.Signal[string]
 	offline            *core.Signal[offlineState]
 	webFolders         *core.Signal[map[string]string]
-	probeDir   func(string) error
+	probeDir           func(string) error
 	// canWrite is whether the folder of the current site takes files, as the
 	// last look at it found, where Android tells it in settings.
 	canWrite *core.Signal[bool]
@@ -258,7 +290,7 @@ type App struct {
 	vault *vault
 	// keychainTold is whether the user was told this run of a secure store
 	// the platform lacks.
-	keychainTold bool
+	keychainTold  bool
 	notified      map[string]bool
 	offlineBusy   bool
 	polling       bool
@@ -322,6 +354,15 @@ type App struct {
 	clients    map[string]*openlist.Client
 	cache      map[string]listResult
 	cacheOrder []string
+
+	// relogins holds the sign-in in flight for a site, so that the requests
+	// that hit an expired token at once wait for one sign-in, not one each.
+	reloginMu sync.Mutex
+	relogins  map[string]*reloginCall
+	// reloginLast remembers how the last sign-in by itself went for a site,
+	// so a wave of refused requests does not sign in again and again, and a
+	// sign-in that just failed is not tried on every request.
+	reloginLast map[string]reloginRecord
 }
 
 // sigAlways is a signal that tells its readers on every write, for values
@@ -333,8 +374,13 @@ func sigAlways[T any](cx *core.Scope, v T) *core.Signal[T] {
 // newApp builds the state in cx, which is the root scope.
 func newApp(cx *core.Scope, secrets store.Secrets) *App {
 	a := &App{cx: cx, secrets: secrets, clients: map[string]*openlist.Client{}, cache: map[string]listResult{},
-		uploadFile: map[string]core.File{}, uploadSeen: map[string]bool{}, toaster: ui.NewToaster(cx),
+		relogins:    map[string]*reloginCall{},
+		reloginLast: map[string]reloginRecord{},
+		uploadFile:  map[string]core.File{}, uploadSeen: map[string]bool{}, toaster: ui.NewToaster(cx),
 		resumableFail: map[string]bool{}, notifyItemKeys: map[string]bool{}}
+	if l, ok := secrets.(store.Logins); ok {
+		a.accounts = l
+	}
 
 	a.tab = core.NewSignal(cx, tabFiles)
 
@@ -763,10 +809,27 @@ func (a *App) client() *openlist.Client {
 	return a.clientFor(s)
 }
 
-// clientFor makes the client of a site with the token kept for it.
+// clientFor makes the client of a site with the token kept for it, which
+// signs in again by itself when that token expires and the account is kept.
 func (a *App) clientFor(s store.Site) *openlist.Client {
 	tok, _ := a.secrets.Get(s.ID)
-	return &openlist.Client{BaseURL: s.URL, Token: tok, HTTP: apiHTTP}
+	c := &openlist.Client{BaseURL: s.URL, Token: tok, HTTP: apiHTTP}
+	if a.accounts != nil {
+		c.SetReauth(func(ctx context.Context, rejected string) (string, error) { return a.relogin(ctx, s, rejected) })
+	}
+	return c
+}
+
+// savedLogin is the account kept for a site, for signing in again.
+func (a *App) savedLogin(id string) (store.Account, bool) {
+	if a.accounts == nil {
+		return store.Account{}, false
+	}
+	acct, ok := a.accounts.Login(id)
+	if !ok || strings.TrimSpace(acct.User) == "" || acct.Pass == "" {
+		return store.Account{}, false
+	}
+	return acct, true
 }
 
 // syncClients remembers a client per site for the transfers, which run off
@@ -847,6 +910,7 @@ func (a *App) removeSite(id string) {
 		}
 	}
 	_ = a.secrets.Remove(id)
+	a.forgetRelogin(id)
 	if isWeb() {
 		webFolderForget(id)
 		a.webFolders.Update(func(m map[string]string) map[string]string { return withoutKey(m, id) })
