@@ -400,6 +400,27 @@ func TestPreviewOfUnsupportedFile(t *testing.T) {
 	app.WaitFor("id:preview", time.Second)
 }
 
+func TestPreviewBackClosesPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reduce bool
+	}{
+		{name: "animated"},
+		{name: "reduced motion", reduce: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newFakeServer(t)
+			srv.tree["/"] = append(srv.tree["/"], fakeEntry{Name: "data.bin", Size: 5})
+			app := start(t, seed(srv.URL), nsgotest.Environment(core.Environment{ReduceMotion: tc.reduce}))
+			app.WaitFor("id:file-data.bin", 2*time.Second)
+			app.Press("id:file-data.bin")
+			app.WaitFor("id:preview", time.Second)
+			app.Back()
+			app.WaitForGone("id:preview", time.Second)
+		})
+	}
+}
+
 // TestScreenshots saves the main screens in both appearances when the tests
 // run in a real window (go tool nsgo test -target macos); headless it does
 // nothing.
@@ -883,9 +904,9 @@ func TestResumedDownloadWaitsForVaultTokens(t *testing.T) {
 func TestOfflineTaskNameStripsMarkdownLinks(t *testing.T) {
 	for in, want := range map[string]string{
 		"transfer [](/downloads/SimpleHttp/54a70e34-4a7a-41ec-834b-d2b3b74a170e/settings) to [/local](/)": "transfer settings to /local",
-		"transfer [archive.zip](/downloads/aria2/123/archive.zip) to [/Media](/Media)":                  "transfer archive.zip to /Media",
-		"download http://127.0.0.1:5244/api/public/settings to (/local)":                                "download http://127.0.0.1:5244/api/public/settings to (/local)",
-		"[aria2]: downloading":                                                                          "[aria2]: downloading",
+		"transfer [archive.zip](/downloads/aria2/123/archive.zip) to [/Media](/Media)":                    "transfer archive.zip to /Media",
+		"download http://127.0.0.1:5244/api/public/settings to (/local)":                                  "download http://127.0.0.1:5244/api/public/settings to (/local)",
+		"[aria2]: downloading": "[aria2]: downloading",
 	} {
 		if got := offlineTaskName(in); got != want {
 			t.Errorf("offlineTaskName(%q) = %q, want %q", in, got, want)
