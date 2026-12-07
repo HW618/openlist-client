@@ -10,5 +10,6 @@ import (
 )
 
 func main() {
-	nsgo.Run(func(cx *core.Scope) { app.Run(cx, nsgo.SetMainView) }, nsgo.WindowSize(960, 720))
+	nsgo.Run(func(cx *core.Scope) { app.Run(cx, nsgo.SetMainView) },
+		nsgo.WindowSize(960, 720), nsgo.WindowTitleBar(core.TitleBarSystem, 0))
 }

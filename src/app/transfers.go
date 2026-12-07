@@ -202,7 +202,7 @@ func (a *App) taskCard(cx *core.Scope, task func() transfer.Task) core.Node {
 	act := func(svg func() *core.SVG, label string, run func()) core.Node {
 		return ui.IconButton{Icon: svg, Label: label, OnPress: run, Size: 36, IconSize: 18}
 	}
-	actions := core.View{Style: core.Style{Direction: core.Row, Gap: 2, FlexShrink: 0}, Children: []core.Node{
+	actions := core.View{Style: core.Style{Direction: core.Row, Gap: 2, FlexShrink: core.NoShrink}, Children: []core.Node{
 		core.Show{When: func() bool { return task().Status == transfer.Active }, Then: func(cx *core.Scope) core.Node {
 			return act(lucide.Pause, locales.Pause(cx), func() { a.engine.Pause(id); a.syncTasks() })
 		}},

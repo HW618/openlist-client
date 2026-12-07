@@ -282,7 +282,7 @@ func (a *App) pathRow(cx *core.Scope, id, title, desc string, value func() strin
 			txt(cx, title, theme.TypeBody, cText),
 			txt(cx, desc, theme.TypeCaption, cMuted),
 		}},
-		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, FlexShrink: 0}, Children: actions},
+		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, FlexShrink: core.NoShrink}, Children: actions},
 	}}
 	pill := press(title, choose,
 		core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Padding: core.Symmetric(8, 10), CornerRadius: theme.RadiusSM, BorderWidth: 1, AlignSelf: core.AlignStretch},

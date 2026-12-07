@@ -316,7 +316,7 @@ func (a *App) offlineCard(cx *core.Scope, task func() openlist.OfflineTask) core
 	act := func(svg func() *core.SVG, label, action string) core.Node {
 		return ui.IconButton{Icon: svg, Label: label, OnPress: func() { a.offlineAction(task(), action) }, Size: 36, IconSize: 18}
 	}
-	actions := core.View{Style: core.Style{Direction: core.Row, Gap: 2, FlexShrink: 0}, Children: []core.Node{
+	actions := core.View{Style: core.Style{Direction: core.Row, Gap: 2, FlexShrink: core.NoShrink}, Children: []core.Node{
 		core.Show{When: func() bool { return task().Failed() }, Then: func(cx *core.Scope) core.Node {
 			return act(lucide.RotateCcw, locales.Retry(cx), "retry")
 		}},
