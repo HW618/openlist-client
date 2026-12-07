@@ -40,8 +40,12 @@ android:
   # Saving in the shared Download folders, and not only through the save dialog,
   # needs the user to allow "All files access" for the app in System settings.
   # POST_NOTIFICATIONS (Android 13+) is required for task completion notifications
-  # and transfer progress notifications.
-  permissions: [MANAGE_EXTERNAL_STORAGE, WRITE_EXTERNAL_STORAGE, POST_NOTIFICATIONS]
+  # and transfer progress notifications. WAKE_LOCK keeps the CPU awake while the
+  # dataSync foreground service runs a transfer with the screen off.
+  permissions: [MANAGE_EXTERNAL_STORAGE, WRITE_EXTERNAL_STORAGE, POST_NOTIFICATIONS, WAKE_LOCK]
+  # Declares the dataSync foreground service that mobile.StartDataSync starts, so
+  # the Go transfer engine keeps running while Android backgrounds the app.
+  data_sync: true
 
 # Android release signing (ROADMAP §0). Do not put passwords in this file.
 # Release CI writes the keystore from GitHub Secrets and passes -keystore /

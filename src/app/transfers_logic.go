@@ -168,6 +168,9 @@ func (a *App) bindLifecycleAndNetwork() {
 			if lc == core.LifecycleActive {
 				a.wakeTransfers()
 				a.retryResumableFailed()
+				// Android starts its dataSync service only while active, so
+				// try again now that it can.
+				a.dataSyncFailed = false
 				a.syncTransferProgress(a.tasks.GetUntracked())
 			}
 		})

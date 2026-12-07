@@ -301,6 +301,11 @@ type App struct {
 	progressNotifyAt     time.Time
 	progressNotifyTimer  bool
 	releaseAwake         func()
+	// dataSync is Android's foreground service that keeps the Go transfer
+	// engine alive, and dataSyncFailed says it could not start this run of
+	// transfers, so the silent notification is used instead.
+	dataSync       dataSyncSession
+	dataSyncFailed bool
 
 	// Desktop tray and window lifecycle.
 	appScope    *core.Scope

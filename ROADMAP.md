@@ -1,12 +1,12 @@
 # 路线图 / Roadmap
 
-本文档列出 OpenList Client 的后续计划，并对每一项做了可行性评估。评估基于 [NSGo](https://nsgo.dev/) v0.3.0 的文档与源码及本项目现有代码；凡是文档里没有写明、需要动手验证的地方，都标成了「待验证」，并列在文末的验证清单里。
+本文档列出 OpenList Client 的后续计划，并对每一项做了可行性评估。评估基于 [NSGo](https://nsgo.dev/) v0.4.0 的文档与源码及本项目现有代码；凡是文档里没有写明、需要动手验证的地方，都标成了「待验证」，并列在文末的验证清单里。
 
 > 状态说明：✅ 现有能力就能做 · ⚠️ 能做，但有平台限制或要先验证 · ❌ 目前做不到，需要 NSGo 上游支持或换方案
 
 ## 现状（v0.2.0 已有）
 
-多服务器管理、目录浏览（面包屑、排序、列表/网格）、搜索、多选与批量移动/删除、上传/下载队列、离线下载、图片/视频/音频/文本预览（文本只读）、系统安全存储保存登录、按服务器设置本机下载目录、权限检查与引导、GitHub Release 自动构建；v0.2.0 起增加任务完成通知、应用 ID 迁移、桌面托盘、后台传输与 PR CI。
+多服务器管理、目录浏览（面包屑、排序、列表/网格）、搜索、多选与批量移动/删除、上传/下载队列、离线下载、图片/视频/音频/文本预览（文本只读）、系统安全存储保存登录、按服务器设置本机下载目录、权限检查与引导、GitHub Release 自动构建；v0.2.0 起增加任务完成通知、应用 ID 迁移、桌面托盘、后台传输与 PR CI。未发布的改动：Android 传输改由 `dataSync` 前台服务保活（NSGo v0.4.0，见第 1 项）。
 
 ## 总览
 
@@ -65,7 +65,7 @@
 - 安卓需要在 `nsgo.yaml` 的 `android.permissions` 加 `POST_NOTIFICATIONS`（Android 13+）。
 
 **限制（要在文档和界面里说清楚）**
-- 当前所有下载与上传均运行在 Go 传输引擎中（支持 `.part` 断点续传、失败与连接停滞自动重试、前后台切换与恢复联网自动续传，以及 Android 应用内单条静音进度通知；此前尝试接入的 NSGo `cx.Download` / Android `BackgroundDownloadService` 因真机频繁报 `SocketException` 且会强制显示系统下载器通知已被移除）。由于 NSGo v0.3.0 仍缺少面向任意 Go 传输的通用前台服务与后台上传接口，移动端切到后台后若系统挂起进程仍可能中断传输，回到应用或恢复网络时会从 `.part` 断点继续；离线下载在服务器端完成后，应用没在运行也收不到通知（需要服务器推送，OpenList 没有）。
+- 当前所有下载与上传均运行在 Go 传输引擎中（支持 `.part` 断点续传、失败与连接停滞自动重试、前后台切换与恢复联网自动续传；此前尝试接入的 NSGo `cx.Download` / Android `BackgroundDownloadService` 因真机频繁报 `SocketException` 且会强制显示系统下载器通知已被移除）。Android 自 NSGo v0.4.0 起改用 `mobile.StartDataSync` 的 `dataSync` 前台服务保活：传输期间 Go 进程在退到后台、Activity 被销毁后仍继续运行，界面上那条静音进度通知由该服务提供。前台服务必须显示通知，所以关闭通知总开关时不会启动保活，回到应用后仍从 `.part` 断点继续。Android 15 起对 `dataSync` 有累计时长配额，用尽时服务被停止，`OnTimeout` 回调会暂停活跃任务并保存断点。iOS 仍缺少等价的后台 Go 任务接口，切到后台后可能被挂起；离线下载在服务器端完成后，应用没在运行也收不到通知（需要服务器推送，OpenList 没有）。
 - Windows 上点击通知要把应用启动起来，需要用安装包安装过（NSGo 说明）。
 - Linux 和网页版只显示本次运行里发出的通知。
 
@@ -77,7 +77,7 @@
 
 **目标**：用户能在应用里看到、管理已下载的文件；安卓的默认下载位置不再局限于系统的几个公共文件夹。
 
-**现状**：安卓目前只能在 `Download`、`Documents`、`Pictures` 等固定列表里选（`androidFolders`）。原因是 NSGo 的 `PickDirectories` 在安卓上给的是**只读**的 `fs.FS`，没有路径，不能写入。
+**现状**：安卓目前只能在 `Download`、`Documents`、`Pictures` 等固定列表里选（`androidFolders`）。原因是 NSGo 的 `PickDirectories` 在安卓上给的是**只读**的 `fs.FS`，没有路径，不能写入。NSGo v0.4.0 的 `PickDirectoriesOptions.Persist` 能跨重启保留这份**只读**授权（`Directory.Token` + `Scope.OpenDirectory`），可用于备份源文件夹（第 7 项），但 `Directory` 仍没有路径和写入接口，所以「选任意可写下载目录」仍未解决。
 
 **可行性：✅**。
 
@@ -222,7 +222,7 @@ OpenList 自带 WebDAV 服务（`/dav`）。系统文件管理器原生支持挂
 | 平台 | 能做到什么 |
 | --- | --- |
 | macOS / Windows / Linux | 应用开着（含托盘/菜单栏常驻，`nsgo.Run(App)` + `desktop` 托盘）时持续监听并备份。开机自启 NSGo 没有现成接口，需要用各系统的登录项（macOS 登录项、Windows 启动项、Linux autostart）单独实现（待验证） |
-| 安卓 | 应用在前台或刚打开时备份；`MANAGE_EXTERNAL_STORAGE` 允许读取任意文件夹（第 2 项）；**应用退出后不备份** |
+| 安卓 | 备份要在应用内启动；启动后的传输由 `dataSync` 前台服务保活（通知总开关关闭时不保活），系统结束进程后不备份；`MANAGE_EXTERNAL_STORAGE` 允许读取任意文件夹（第 2 项） |
 | iOS | 只能在应用打开时、对用户选的文件夹/相册备份；沙盒读不到其他应用的文件；相册只能经系统选择器逐次选择，**不能做全相册自动备份** |
 | 网页 | 不支持（浏览器不能在后台读本机文件夹） |
 
@@ -293,12 +293,12 @@ OpenList 自带 WebDAV 服务（`/dav`）。系统文件管理器原生支持挂
 | V4 | OpenList 登录接口的 `otp_code` 字段；WebDAV 的账号权限开关 | 3、6 |
 | V5 | NSGo 能否生成 iOS 的 `PrivacyInfo.xcprivacy` | 9 |
 | V6 | 桌面端开机自启和托盘常驻的做法 | 7 |
-| V7 | 安卓上通知在应用被划掉后的行为，以及传输在后台能撑多久 | 1、7 |
+| V7 | 安卓 `dataSync` 保活的实际时长、应用被划掉后的行为，以及 `OnTimeout` 暂停是否符合预期 | 1、7 |
 | V8 | 网络类型（Wi-Fi/蜂窝）NSGo 是否能读取，用于"仅 Wi-Fi"选项 | 7 |
 
 ## 需要向 NSGo 提的需求（上游）
 
-- 通用 Go 后台任务与后台上传接口：v0.3.0 虽然提供了 `cx.Download`（Android `dataSync` 前台服务与 iOS 后台 `URLSession`）及 `widget.StartActivity`（Live Updates），但 `HttpURLConnection` 在真机环境容易发生 `SocketException` 且会显示独立于应用的系统通知；仍需要能托管 Go 传输（上传与断点下载）的通用 Android 前台服务（`dataSync` 类型）及 iOS 后台任务接口（以及安卓 `mediaPlayback` 前台服务）。
+- iOS 通用后台任务接口：Android 已在 v0.4.0 通过 `mobile.StartDataSync` 提供 `dataSync` 前台服务，iOS 仍没有等价能力，Go 传输在应用挂起后仍会停；另需安卓 `mediaPlayback` 前台服务用于音频后台播放。
 - 安卓/iOS 接收分享（v0.3.0 已新增 `mobile.OnShared` + `android.share_types`）、安卓 `DocumentsProvider`、iOS File Provider 扩展。
 - 安卓 `cx.AuthSession` 支持（v0.3.0 已通过 Custom Tabs 支持安卓 `cx.AuthSession`）。
 - 安卓 `PickDirectories` 返回可写目录或保留路径。
