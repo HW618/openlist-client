@@ -41,7 +41,7 @@ func kindIcon(k openlist.Kind) func() *core.SVG {
 func (a *App) filesPage(cx *core.Scope) core.Node {
 	body := core.View{Style: fillStyle, Children: []core.Node{a.filesBody(cx)}}
 	return core.View{
-		Style:    core.Style{FlexGrow: 1, FlexShrink: 1, MinHeight: core.Pt(0), Position: core.Relative},
+		Style:    core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Position: core.Relative},
 		OnLayout: func(b core.Bounds) { a.fabBox.Set(b.Size) },
 		Children: []core.Node{
 			page(cx,
@@ -80,11 +80,11 @@ func (a *App) siteHeader(cx *core.Scope) core.Node {
 			}
 		},
 		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Padding: core.Symmetric(6, 12), MinHeight: core.Pt(36),
-			CornerRadius: theme.RadiusPill, BorderWidth: 1, MinWidth: core.Pt(0), FlexShrink: 1},
+			CornerRadius: theme.RadiusPill, BorderWidth: 1, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)},
 		StyleFunc: func() core.Style { return core.Style{Background: th.Surface(), BorderColor: th.Border()} },
 		Children: []core.Node{
 			icon(cx, lucide.Server, 16, cAccent),
-			core.View{Style: core.Style{MinWidth: core.Pt(0), FlexShrink: 1}, Children: []core.Node{
+			core.View{Style: core.Style{MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)}, Children: []core.Node{
 				oneLine(txtf(cx, name, theme.TypeSmall.Merge(core.Style{FontWeight: ui.Semibold}), cText)),
 			}},
 			icon(cx, lucide.ChevronDown, 16, cMuted),
@@ -93,14 +93,14 @@ func (a *App) siteHeader(cx *core.Scope) core.Node {
 	addSiteBtn := core.View{
 		Role: core.RoleButton, Label: locales.AddSiteAction(cx), TestID: "header-add-site",
 		OnPress:   func(core.PressEvent) { a.openSheet(sheetState{Kind: sheetAddSite}) },
-		Style:     core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Padding: core.Symmetric(6, 10), MinHeight: core.Pt(36), CornerRadius: theme.RadiusPill, BorderWidth: 1, FlexShrink: 0},
+		Style:     core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Padding: core.Symmetric(6, 10), MinHeight: core.Pt(36), CornerRadius: theme.RadiusPill, BorderWidth: 1, FlexShrink: core.NoShrink},
 		StyleFunc: func() core.Style { return core.Style{Background: th.Surface(), BorderColor: th.Border()} },
 		Children: []core.Node{
 			oneLine(txt(cx, locales.HeaderAddSite(cx), theme.TypeSmall.Merge(core.Style{FontWeight: ui.Semibold}), cAccent)),
 		},
 	}
 	siteGroup := core.View{
-		Style:    core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, MinWidth: core.Pt(0), FlexShrink: 1},
+		Style:    core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)},
 		Children: []core.Node{pill, addSiteBtn},
 	}
 	return header(cx,
@@ -209,7 +209,7 @@ func (a *App) commitGlobal() {
 // toolbar is the path and the buttons that sort and lay out the files.
 func (a *App) toolbar(cx *core.Scope) core.Node {
 	th := theme.Of(cx)
-	crumbs := core.Scroll{Horizontal: true, HideIndicator: true, Style: core.Style{FlexGrow: 1, FlexShrink: 1, MinWidth: core.Pt(0)},
+	crumbs := core.Scroll{Horizontal: true, HideIndicator: true, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
 		Children: []core.Node{
 			core.View{Role: core.RoleGroup, Label: locales.BreadcrumbLabel(cx), Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2},
 				Children: []core.Node{core.Each(
@@ -464,7 +464,7 @@ func checkMark(cx *core.Scope, on func() bool) core.Node {
 	th := theme.Of(cx)
 	return core.View{
 		Style: core.Style{Width: core.Pt(22), Height: core.Pt(22), CornerRadius: 11, BorderWidth: 2, AlignItems: core.AlignCenter,
-			JustifyContent: core.JustifyCenter, FlexShrink: 0},
+			JustifyContent: core.JustifyCenter, FlexShrink: core.NoShrink},
 		StyleFunc: func() core.Style {
 			if on() {
 				return core.Style{Background: th.Accent(), BorderColor: th.Accent()}
@@ -482,7 +482,7 @@ func itemTile(cx *core.Scope, it browse.Item, size core.Points) core.Node {
 	if it.Thumb == "" || (it.Kind != openlist.KindImage && it.Kind != openlist.KindVideo) {
 		return glyph
 	}
-	return core.View{Style: core.Style{Width: core.Pt(size), Height: core.Pt(size), CornerRadius: 10, Overflow: core.Hidden, FlexShrink: 0},
+	return core.View{Style: core.Style{Width: core.Pt(size), Height: core.Pt(size), CornerRadius: 10, Overflow: core.Hidden, FlexShrink: core.NoShrink},
 		Children: []core.Node{core.Image{Source: core.Src(it.Thumb), ResizeMode: core.Cover, Label: it.Name,
 			Style: core.Style{Width: core.Pct(100), Height: core.Pct(100)}}}}
 }

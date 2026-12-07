@@ -71,7 +71,7 @@ func buildRoot(cx *core.Scope, secrets store.Secrets) (core.Node, *App) {
 	}
 	th := theme.Of(cx)
 	return core.View{
-		Style:     core.Style{FlexGrow: 1, FlexShrink: 1, MinHeight: core.Pt(0), Position: core.Relative},
+		Style:     core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Position: core.Relative},
 		StyleFunc: func() core.Style { return core.Style{Background: th.Background(), Color: th.Text()} },
 		Children: []core.Node{
 			app.shell(cx),

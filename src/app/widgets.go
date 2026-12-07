@@ -71,7 +71,7 @@ func col(gap core.Points, kids ...core.Node) core.View {
 func spacer() core.Node { return core.View{Style: core.Style{FlexGrow: 1}} }
 
 // fillStyle is the style of a box that takes the room left.
-var fillStyle = core.Style{FlexGrow: 1, FlexShrink: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)}
+var fillStyle = core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), MinHeight: core.Pt(0)}
 
 // cardStyle is the surface of a card: a warm fill with a soft hairline.
 func cardStyle(cx *core.Scope, radius core.Points) func() core.Style {
@@ -94,7 +94,7 @@ func tile(cx *core.Scope, svg func() *core.SVG, kind string, size, radius core.P
 	th := theme.Of(cx)
 	return core.View{
 		Style: core.Style{Width: core.Pt(size), Height: core.Pt(size), CornerRadius: radius, AlignItems: core.AlignCenter,
-			JustifyContent: core.JustifyCenter, FlexShrink: 0},
+			JustifyContent: core.JustifyCenter, FlexShrink: core.NoShrink},
 		StyleFunc: func() core.Style { return core.Style{Background: ui.Alpha(th.KindColor(kind), 0.13)} },
 		Children:  []core.Node{ui.Icon(svg, size*0.5, func() core.Color { return th.KindColor(kind) })},
 	}
@@ -164,8 +164,8 @@ func buttons(kids ...core.Node) core.Node {
 // page frames a tab's content: the room left, with the content kept to a
 // readable width and centered on a wide window.
 func page(cx *core.Scope, kids ...core.Node) core.Node {
-	return core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, MinHeight: core.Pt(0), AlignItems: core.AlignCenter},
-		Children: []core.Node{core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, MinHeight: core.Pt(0), Width: core.Pct(100),
+	return core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), AlignItems: core.AlignCenter},
+		Children: []core.Node{core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Width: core.Pct(100),
 			MaxWidth: core.Pt(theme.ContentMax)}, Children: kids}}}
 }
 
@@ -261,7 +261,7 @@ func (a *App) sheetFrameWithAction(title string, headAction core.Node, body []co
 	}
 	scroll := core.Scroll{
 		Ref:       scrollRef,
-		Style:     core.Style{FlexShrink: 1, MinHeight: core.Pt(0), MinWidth: core.Pt(0)},
+		Style:     core.Style{FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), MinWidth: core.Pt(0)},
 		StyleFunc: func() core.Style { return core.Style{MaxHeight: core.Pt(scrollMax())} },
 		BehaviorFunc: func() core.ScrollBehavior {
 			ch := contentH.Get()
@@ -325,7 +325,7 @@ func (a *App) sheetFrameWithAction(title string, headAction core.Node, body []co
 	}
 	wrap := core.View{
 		OnPress: dismiss, NoFocus: true, ImportantForAccessibility: core.ImportantNo,
-		Style:   core.Style{Gap: 12},
+		Style: core.Style{Gap: 12},
 		StyleFunc: func() core.Style {
 			safeBottom := cx.Env().SafeArea().Bottom
 			return core.Style{
