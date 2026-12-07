@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
@@ -18,6 +19,10 @@ import (
 
 // maxTextPreview is the most bytes of a text file the preview reads.
 const maxTextPreview = 1 << 20
+
+// previewCloseDuration is how long the preview slides away after back or the
+// back button, before it leaves the screen.
+const previewCloseDuration = 220 * time.Millisecond
 
 // previewReq says which file to preview, with the client to read it.
 type previewReq struct {
@@ -93,6 +98,22 @@ func (a *App) previewLayer(cx *core.Scope) core.Node {
 func (a *App) previewView(cx *core.Scope, it browse.Item) core.Node {
 	th := theme.Of(cx)
 	kind := browse.Previewable(it.Name)
+	closing := core.NewSignal(cx, false)
+	close := func() {
+		if closing.Get() {
+			return
+		}
+		if cx.Env().ReduceMotion() {
+			a.closePreview()
+			return
+		}
+		closing.Set(true)
+		cx.AfterFunc(previewCloseDuration, a.closePreview)
+	}
+	cx.OnBackPress(func() bool {
+		close()
+		return true
+	})
 	state := func() string {
 		switch {
 		case a.previewRes.Loading():
@@ -171,11 +192,23 @@ func (a *App) previewView(cx *core.Scope, it browse.Item) core.Node {
 		}}
 	return core.View{
 		Role: core.RoleGroup, Label: locales.PreviewLabel(cx), TestID: "preview",
-		Style:     core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), ZIndex: 50},
-		StyleFunc: func() core.Style { return core.Style{Background: th.Background()} },
+		Style: core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), ZIndex: 50},
+		StyleFunc: func() core.Style {
+			s := core.Style{Background: th.Background()}
+			if closing.Get() {
+				s.Opacity = core.Alpha(0.72)
+				s.Transform.TranslateXPercent = 30
+				s.Transition = core.Transition{
+					Duration:   previewCloseDuration,
+					Easing:     core.EaseOut,
+					Properties: core.TransitionOpacity | core.TransitionTransform,
+				}
+			}
+			return s
+		},
 		Children: []core.Node{page(cx,
 			header(cx,
-				iconButton(lucide.ArrowLeft, locales.PreviewBackLabel(cx), a.closePreview),
+				iconButton(lucide.ArrowLeft, locales.PreviewBackLabel(cx), close),
 				core.View{Style: fillStyle, Children: []core.Node{oneLine(txt(cx, it.Name, theme.TypeSheet, cText))}},
 				iconButton(lucide.Download, locales.PreviewDownloadLabel(cx), func() { a.download([]browse.Item{it}) })),
 			body, info)},

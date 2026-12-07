@@ -15,6 +15,8 @@
     权限对话框 ............................... src/app/permissions.go · src/internal/access
     通知权限引导与被拒引导 ................... src/app/permissions.go
     预览 / 悬浮按钮 .......................... src/app/preview.go · src/app/fabview.go
+    预览返回（Android 返回手势 / 桌面 Esc；Android 14+ 预测性返回） ... src/app/preview.go
+    图片预览 · 保存到相册（Android/iOS） ..... src/app/preview.go · mobile.SavePhoto
 
   演示参数（URL query）
     ?platform=desktop|web|android   切换“本机默认下载位置”的平台变体
@@ -1213,6 +1215,20 @@
     .preview-body {
       padding: var(--space-4);
     }
+    .preview-actions .btn-primary,
+    .preview-actions .btn-secondary {
+      flex: 1;
+      min-width: 0;
+      padding: 0 10px;
+      white-space: nowrap;
+    }
+    #previewOverlay {
+      transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    #previewOverlay.preview-closing {
+      transform: translateX(30%);
+      opacity: 0.72;
+    }
     .preview-stage {
       border-radius: var(--radius-sm);
       background: var(--surface);
@@ -2064,7 +2080,7 @@
       <section class="overlay-screen od-screen" id="previewOverlay" hidden aria-label="文件预览">
         <header class="app-header">
           <div class="od-row header-bar">
-            <button type="button" class="icon-btn" id="btnClosePreview" aria-label="返回文件列表">
+            <button type="button" class="icon-btn" id="btnClosePreview" aria-label="返回文件列表" aria-keyshortcuts="Escape" title="返回（Android 返回手势 / Esc）">
               <svg class="od-icon" style="--od-icon-size:20px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
             </button>
             <div class="od-fill" style="text-align:center">
@@ -2078,9 +2094,10 @@
         </header>
         <div class="od-scroll preview-body" id="previewBody"></div>
         <footer class="app-header" style="border-top:1px solid var(--border-soft); border-bottom:none">
-          <div class="od-row" style="justify-content:space-between; min-height:44px">
-            <button type="button" class="btn-secondary" id="btnPreviewCopyLink" style="flex:1">复制直链</button>
-            <button type="button" class="btn-primary" id="btnPreviewQueue" style="flex:1">下载到本地</button>
+          <div class="od-row preview-actions" id="previewActions" style="justify-content:space-between; min-height:44px">
+            <button type="button" class="btn-secondary" id="btnPreviewCopyLink">复制直链</button>
+            <button type="button" class="btn-primary" id="btnPreviewQueue">下载到本地</button>
+            <button type="button" class="btn-primary" id="btnPreviewSavePhoto" hidden>保存到相册</button>
           </div>
         </footer>
       </section>
@@ -2441,6 +2458,7 @@
       const previewTitle = $('#previewTitle');
       const previewSub = $('#previewSub');
       const previewBody = $('#previewBody');
+      const btnPreviewSavePhoto = $('#btnPreviewSavePhoto');
 
       const sheetBackdrop = $('#sheetBackdrop');
       const sheetTitle = $('#sheetTitle');
@@ -2469,6 +2487,8 @@
 
       let previewNodeId = null;
       let mediaTimer = null;
+      let previewCloseTimer = null;
+      let savePhotoTimer = null;
       let toastTimer = null;
       let longPressTimer = null;
       let longPressTriggered = false;
@@ -3220,9 +3240,32 @@
       }
 
       /* ─── Preview Screen ─── */
+      function closePreview(animate = true) {
+        if (previewOverlay.hidden) return;
+        clearInterval(mediaTimer);
+        clearTimeout(savePhotoTimer);
+        const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (!animate || reduceMotion) {
+          previewOverlay.hidden = true;
+          previewOverlay.classList.remove('preview-closing');
+          return;
+        }
+        previewOverlay.classList.add('preview-closing');
+        clearTimeout(previewCloseTimer);
+        previewCloseTimer = setTimeout(() => {
+          previewOverlay.hidden = true;
+          previewOverlay.classList.remove('preview-closing');
+        }, 220);
+      }
+
       function openPreview(nodeId) {
         const node = state.nodes[nodeId];
         if (!node) return;
+        clearTimeout(previewCloseTimer);
+        previewOverlay.classList.remove('preview-closing');
+        clearTimeout(savePhotoTimer);
+        btnPreviewSavePhoto.disabled = false;
+        btnPreviewSavePhoto.textContent = '保存到相册';
         previewNodeId = nodeId;
         previewTitle.textContent = node.name;
         previewSub.textContent = `${formatBytes(node.size)} · ${node.date}`;
@@ -3321,6 +3364,9 @@
           `;
         }
 
+        const showSavePhoto = state.platform === 'android' && node.type === 'image';
+        btnPreviewSavePhoto.hidden = !showSavePhoto;
+        btnPreviewQueue.className = showSavePhoto ? 'btn-secondary' : 'btn-primary';
         previewOverlay.hidden = false;
       }
 
@@ -4363,10 +4409,7 @@
       });
 
       /* Preview Events */
-      $('#btnClosePreview').addEventListener('click', () => {
-        clearInterval(mediaTimer);
-        previewOverlay.hidden = true;
-      });
+      $('#btnClosePreview').addEventListener('click', () => closePreview());
       $('#btnPreviewDownload').addEventListener('click', () => {
         if (previewNodeId && state.nodes[previewNodeId]) enqueueDownload(state.nodes[previewNodeId]);
       });
@@ -4375,6 +4418,25 @@
       });
       $('#btnPreviewCopyLink').addEventListener('click', () => {
         showToast('已复制签名直链到剪贴板');
+      });
+      btnPreviewSavePhoto.addEventListener('click', () => {
+        if (btnPreviewSavePhoto.disabled) return;
+        btnPreviewSavePhoto.disabled = true;
+        btnPreviewSavePhoto.textContent = '保存中…';
+        clearTimeout(savePhotoTimer);
+        savePhotoTimer = setTimeout(() => {
+          btnPreviewSavePhoto.disabled = false;
+          btnPreviewSavePhoto.textContent = '保存到相册';
+          showToast('已保存到相册');
+        }, 650);
+      });
+      document.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape') return;
+        if (!sheetBackdrop.hidden) {
+          closeSheet();
+          return;
+        }
+        if (!previewOverlay.hidden) closePreview();
       });
 
       /* Sheet Events */
