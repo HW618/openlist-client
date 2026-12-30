@@ -122,7 +122,7 @@ jobs:
           fi
 
       - name: Build
-        run: go tool nsgo build -target macos_arm64,macos_x64
+        run: go tool nsgo build -target macos_arm64,macos_x64 -sign -
 
       - name: Add the packages to the release
         run: |

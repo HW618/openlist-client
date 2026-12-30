@@ -27,6 +27,7 @@ sortName: Name
 sortSize: Size
 sortDate: Date
 sortToggleLabel: Change the sort order
+sortDirLabel: Reverse the sort order
 viewToggleLabel: Switch between list and grid
 viewGridShort: Grid
 viewListShort: List
@@ -42,6 +43,7 @@ loading: Loading...
 loadFailed:
   message: Could not load this folder
   description: Title of the error shown in place of a folder's files.
+unreachable: Could not reach the server
 retry: Retry
 needLoginDesc: This site asks you to sign in to see this folder.
 signInAction: Sign in
@@ -127,17 +129,29 @@ siteSwitcherTitle: Switch OpenList site
 addNewSite: + Add new site
 addSiteTitle: Add OpenList site
 signInTitle: Sign in to this site
+signInExpiredTitle: Sign in to this site again
+signInUserLabel: Username
+signInPassLabel: Password
+signInExpiredHint: The sign-in expired, and the saved login could not renew it. Enter your password to continue.
+loginModeLabel: Sign-in method
+loginModeAccount: Username & password (default)
+loginModeToken: Access token
 siteNameLabel: Site name *
 siteNamePlaceholder: "For example: Studio server"
 siteNameError: Enter a site name
 siteUrlLabel: Server address *
 siteUrlPlaceholder: https://pan.example.com
 siteUrlError: Enter a valid address starting with http:// or https://
-siteTokenLabel: Access token (optional)
+siteTokenLabel: Access token *
 siteTokenPlaceholder: ol_live_...
-siteUserLabel: Username (optional)
-siteUserPlaceholder: Used to sign in and get a token
-sitePassLabel: Password
+siteTokenNote: A token that expires has to be replaced here by hand; the app cannot sign in again with it.
+siteUserLabel: Username *
+siteUserPlaceholder: OpenList account
+sitePassLabel: Password *
+siteAccountRequired: Enter the username and password
+siteTokenRequired: Enter the access token
+siteAccountNote: The login is kept in the system's secure store, or until the app closes where there is none. When it expires the app signs in again, so you need not type the password; Sign out deletes it.
+siteAccountNoteWeb: The web app keeps the login for this session only; reloading the page signs you out.
 saveAndConnect: Save and connect
 signInFailed: "Could not sign in: {message}"
 cancel: Cancel
@@ -148,12 +162,12 @@ quickAddTitle: New or upload
 mkdirTitle: Create folder
 folderNameLabel: Folder name *
 folderNamePlaceholder: "For example: Archive"
-folderNameError: Enter a folder name
+folderNameError: "Enter a folder name without / or \\"
 create: Create
 newFileTitle: Create file
 fileNameLabel: File name *
 fileNamePlaceholder: "For example: notes.md or config.txt"
-fileNameError: Enter a file name
+fileNameError: "Enter a file name without / or \\"
 fileBodyLabel: Initial content (optional)
 fileBodyPlaceholder: Type text or Markdown...
 createFile: Create file
@@ -197,7 +211,7 @@ deleteBatchBody: "{count, plural, one {Delete # selected item?} other {Delete # 
 confirmDelete: Delete
 renameTitle: Rename
 renameLabel: New name *
-renameError: Enter a name
+renameError: "Enter a name without / or \\"
 confirmRename: Save
 
 # Local download folder
@@ -303,6 +317,7 @@ previewPause: Pause
 previewSpeedLabel: Playback speed
 previewVideo: Video preview
 previewAudio: Audio preview
+previewAudioHint: Tap the bar for playback controls
 previewSeekLabel: Playback position
 
 # Offline download tasks
@@ -362,11 +377,21 @@ siteRoleGuest: Guest
 siteAuthOk: "Signed in as {user} · {role}"
 siteAuthGuest: Browsing as a guest
 siteNeedLogin: Not signed in
+siteRelogin: The sign-in expired; signing in again…
+siteReloginFailed: Automatic sign-in failed; enter the password again
+signInAgainAction: Sign in again
+filesReloginTitle: The sign-in expired; signing in again…
+filesReloginDesc: The app is using the login saved on this device to reconnect. One moment.
+filesReloginButton: Signing in again
+filesReloginFailedTitle: Automatic sign-in failed
+filesReloginFailedDesc: The saved login no longer works, perhaps because the password changed. Enter the password to sign in again.
 siteAccountDisabled: "Account {user} is disabled"
 siteUnreachable: Can't connect
 toastSiteAuthOk: "{name}: signed in as {user} ({latency})"
 toastSiteGuest: "{name}: reachable, browsing as a guest ({latency})"
 toastSiteNeedLogin: "{name}: not signed in, or the sign-in expired. Sign in again."
+toastReloginDone: "{name}: the sign-in expired and the app signed in again"
+toastReloginFailed: "{name}: automatic sign-in failed. Enter the password."
 toastSiteDisabled: "{name}: the account {user} is disabled"
 toastSiteFailReason: "{name}: can't connect ({reason})"
 siteStatusLine: "{url} · {status}"

@@ -34,14 +34,19 @@ type offlineState struct {
 
 // selectTab shows a tab, and starts reading offline tasks on the Transfers one.
 func (a *App) selectTab(i int) {
+	prev := a.tab.GetUntracked()
 	a.tab.Set(i)
+	if i == tabFiles && prev != tabFiles && a.listEpoch != nil {
+		a.listEpoch.Update(func(n int) int { return n + 1 })
+	}
 	if i == tabTransfers || a.prefs.GetUntracked().NotifyMaster() {
 		a.pollOffline()
 	}
 }
 
 // pollOffline reads the tasks now and again every few seconds while the
-// Transfers tab is shown, or while notifications are on so completions notify.
+// Transfers tab is shown, while notifications are on so completions notify,
+// or while a task is still unfinished so the folder listing can update.
 func (a *App) pollOffline() {
 	a.refreshOffline()
 	if a.polling {
@@ -54,8 +59,19 @@ func (a *App) pollOffline() {
 		wantNotify := a.prefs.GetUntracked().NotifyMaster()
 		curID := a.siteID.GetUntracked()
 		st := a.offline.GetUntracked()
-		adminBlocked := !onTransfers && st.SiteID == curID && st.Admin
-		if (!onTransfers && !wantNotify) || curID == "" || adminBlocked {
+		unfinished := false
+		if st.SiteID == curID {
+			for _, t := range st.Tasks {
+				if !t.Finished() {
+					unfinished = true
+					break
+				}
+			}
+		}
+		// The task list is for admins: an account refused it once is not
+		// asked again by itself; the Transfers page's refresh asks again.
+		adminBlocked := st.SiteID == curID && st.Admin
+		if (!onTransfers && !wantNotify && !unfinished) || curID == "" || adminBlocked {
 			a.polling = false
 			return
 		}
@@ -65,8 +81,26 @@ func (a *App) pollOffline() {
 	a.cx.AfterFunc(offlineEvery, tick)
 }
 
-// refreshOffline reads the offline tasks of the current site.
-func (a *App) refreshOffline() {
+// offlineRead is what reading the offline tasks found.
+type offlineRead struct {
+	Tasks []openlist.OfflineTask
+	// Role is the account's role, when the app had to ask for it.
+	Role    int
+	RoleSet bool
+	// Queried says the task list itself was asked for, so that a refusal of
+	// it, and only of it, says the account is no admin.
+	Queried bool
+}
+
+// refreshOffline reads the offline tasks of the current site, unless the
+// account is known to be no admin.
+func (a *App) refreshOffline() { a.readOffline(false) }
+
+// recheckOffline asks the site who the account is before reading the tasks,
+// for the refresh button: the role may have changed on the server.
+func (a *App) recheckOffline() { a.readOffline(true) }
+
+func (a *App) readOffline(recheck bool) {
 	if !a.ready.GetUntracked() {
 		return
 	}
@@ -79,30 +113,71 @@ func (a *App) refreshOffline() {
 	if a.offlineBusy {
 		return
 	}
+	// The task list is for admins: an account the app knows is no admin is
+	// not asked for it at all, and the Transfers page says why.
+	known, role := false, 0
+	if st, ok := a.status.GetUntracked()[s.ID]; ok && st.RoleKnown {
+		known, role = true, st.Role
+	}
+	if !recheck && known && role != openlist.RoleAdmin {
+		a.offline.Set(offlineState{SiteID: s.ID, Admin: true})
+		return
+	}
 	a.offlineBusy = true
-	goPost(a.cx, func(ctx context.Context) ([]openlist.OfflineTask, error) { return c.OfflineTasks(ctx) },
-		func(list []openlist.OfflineTask, err error) {
-			a.offlineBusy = false
-			cur, now := a.site()
-			if !now || cur.ID != s.ID {
-				return
-			}
-			prev := a.offline.GetUntracked()
-			prevLoaded := prev.Loaded && prev.SiteID == s.ID && !prev.Admin
-			st := offlineState{SiteID: s.ID, Tasks: list, Loaded: true}
+	goPost(a.cx, func(ctx context.Context) (offlineRead, error) {
+		var out offlineRead
+		if !known || recheck {
+			u, err := c.Me(ctx)
 			if err != nil {
-				st.Tasks = nil
-				st.Err = errText(err)
-				st.Admin = openlist.Unauthorized(err)
-				if prev.SiteID == s.ID && !st.Admin {
-					st.Tasks = prev.Tasks
-				}
+				return offlineRead{}, err
 			}
-			a.offline.Set(st)
-			if err == nil && st.Loaded && !st.Admin {
-				a.notifyOfflineOutcomes(s.ID, st.Tasks, prevLoaded)
+			out.Role, out.RoleSet = u.Role, true
+			if u.Role != openlist.RoleAdmin {
+				return out, nil
 			}
-		})
+		}
+		out.Queried = true
+		tasks, err := c.OfflineTasks(ctx)
+		out.Tasks = tasks
+		return out, err
+	}, func(r offlineRead, err error) {
+		a.offlineBusy = false
+		cur, now := a.site()
+		if !now || cur.ID != s.ID {
+			return
+		}
+		if r.RoleSet {
+			m := maps_status_clone(a.status.GetUntracked())
+			st := m[s.ID]
+			st.Role, st.RoleKnown = r.Role, true
+			m[s.ID] = st
+			a.status.Set(m)
+		}
+		prev := a.offline.GetUntracked()
+		prevLoaded := prev.Loaded && prev.SiteID == s.ID && !prev.Admin
+		st := offlineState{SiteID: s.ID, Tasks: r.Tasks, Loaded: true}
+		switch {
+		case err != nil:
+			st.Tasks = nil
+			st.Err = a.errText(err)
+			st.Admin = r.Queried && openlist.Unauthorized(err)
+			if prev.SiteID == s.ID && !st.Admin {
+				st.Tasks = prev.Tasks
+			}
+		case r.RoleSet && r.Role != openlist.RoleAdmin:
+			// Nothing to read: the task list belongs to admins.
+			st.Tasks = nil
+			st.Admin = true
+		}
+		a.offline.Set(st)
+		if err == nil && st.Loaded && !st.Admin {
+			a.notifyOfflineOutcomes(s.ID, st.Tasks, prevLoaded)
+		}
+		if recheck && r.RoleSet && r.Role == openlist.RoleAdmin && a.tab.GetUntracked() == tabTransfers {
+			// The account is an admin after all: read again and keep asking.
+			a.pollOffline()
+		}
+	})
 }
 
 // offlineAction cancels, retries or deletes a task on the server.
@@ -180,7 +255,7 @@ func (a *App) offlineShown() []openlist.OfflineTask {
 // offlineSection is the offline downloads of the site, under the transfers.
 func (a *App) offlineSection(cx *core.Scope) core.Node {
 	th := theme.Of(cx)
-	notice := core.Show{When: func() bool { return a.offline.Get().Err != "" }, Then: func(cx *core.Scope) core.Node {
+	notice := core.Show{When: func() bool { st := a.offline.Get(); return st.Admin || st.Err != "" }, Then: func(cx *core.Scope) core.Node {
 		return core.View{Style: core.Style{Padding: core.All(12), BorderWidth: 1, CornerRadius: theme.RadiusMD}, StyleFunc: cardStyle(cx, theme.RadiusMD),
 			TestID: "offline-notice",
 			Children: []core.Node{core.Text{ContentFunc: func() string {
@@ -199,14 +274,14 @@ func (a *App) offlineSection(cx *core.Scope) core.Node {
 	}, func(cx *core.Scope, task func() openlist.OfflineTask, _ func() int) core.Node {
 		return a.offlineCard(cx, task)
 	})
-	return core.Show{When: func() bool { st := a.offline.Get(); return st.Err != "" || len(st.Tasks) > 0 }, Then: func(cx *core.Scope) core.Node {
+	return core.Show{When: func() bool { st := a.offline.Get(); return st.Admin || st.Err != "" || len(st.Tasks) > 0 }, Then: func(cx *core.Scope) core.Node {
 		return core.View{Style: core.Style{Gap: 10}, Children: []core.Node{
 			row(8,
 				core.View{Style: fillStyle, Children: []core.Node{txt(cx, locales.OfflineTasksTitle(cx), theme.TypeSmall.Merge(core.Style{FontWeight: ui.Semibold}), cSecond)}},
 				core.Show{When: a.offlineHasDone, Then: func(cx *core.Scope) core.Node {
 					return textButtonID(cx, "offline-clear-done", func() string { return locales.OfflineClearDone(cx) }, a.clearOfflineDone)
 				}},
-				iconButton(lucide.RefreshCw, locales.OfflineRefresh(cx), a.refreshOffline)),
+				iconButton(lucide.RefreshCw, locales.OfflineRefresh(cx), a.recheckOffline)),
 			notice, list}}
 	}}
 }
@@ -316,7 +391,7 @@ func (a *App) offlineCard(cx *core.Scope, task func() openlist.OfflineTask) core
 	act := func(svg func() *core.SVG, label, action string) core.Node {
 		return ui.IconButton{Icon: svg, Label: label, OnPress: func() { a.offlineAction(task(), action) }, Size: 36, IconSize: 18}
 	}
-	actions := core.View{Style: core.Style{Direction: core.Row, Gap: 2, FlexShrink: 0}, Children: []core.Node{
+	actions := core.View{Style: core.Style{Direction: core.Row, Gap: 2, FlexShrink: core.NoShrink}, Children: []core.Node{
 		core.Show{When: func() bool { return task().Failed() }, Then: func(cx *core.Scope) core.Node {
 			return act(lucide.RotateCcw, locales.Retry(cx), "retry")
 		}},

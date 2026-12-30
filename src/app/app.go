@@ -55,10 +55,14 @@ func rootWith(cx *core.Scope, secrets store.Secrets) core.Node {
 
 func buildRoot(cx *core.Scope, secrets store.Secrets) (core.Node, *App) {
 	cx.SetTheme(theme.Load())
+	// NSGo 0.6 draws ui controls at desktop size unless the app asks for touch
+	// sizes and compact sheets. Keep the phone look this client already uses.
+	ui.SetAdapt(cx, ui.Adapt{Touch: ui.TouchAuto, Compact: ui.CompactAuto})
 	bars := ui.ScrollbarTheme(cx)
 	bars.Mode = base.ScrollbarAlways
 	base.SetScrollbarTheme(cx, bars)
 	app := newApp(cx, secrets)
+	cx.OnBackPress(app.handleBack)
 	if startupChecks {
 		cx.Post(func() {
 			// Guide notifications before other access checks so the Allow
@@ -71,7 +75,7 @@ func buildRoot(cx *core.Scope, secrets store.Secrets) (core.Node, *App) {
 	}
 	th := theme.Of(cx)
 	return core.View{
-		Style:     core.Style{FlexGrow: 1, FlexShrink: 1, MinHeight: core.Pt(0), Position: core.Relative},
+		Style:     core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Position: core.Relative},
 		StyleFunc: func() core.Style { return core.Style{Background: th.Background(), Color: th.Text()} },
 		Children: []core.Node{
 			app.shell(cx),
@@ -134,9 +138,9 @@ func (a *App) shell(cx *core.Scope) core.Node {
 			Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 2,
 				MinHeight: core.Pt(theme.Touch + 6), CornerRadius: theme.RadiusSM, Position: core.Relative},
 			StyleFunc: func() core.Style {
-				return core.Style{Color: th.Muted(), Selected: &core.Style{Color: th.Accent()}, FocusVisible: ui.FocusRing(cx, -2)}
+				return core.Style{Color: th.Muted(), Selected: &core.Style{Color: th.Accent()}, FocusVisible: ui.FocusRing(-2)}
 			},
-			Children: []core.Node{ui.Icon(t.icon, 22, ui.Inherited),
+			Children: []core.Node{glyph(t.icon, 22, nil),
 				core.Text{Content: t.text, Style: theme.TypeTab, MaxLines: 1}, badge},
 		})
 	}

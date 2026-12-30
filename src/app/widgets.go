@@ -45,10 +45,19 @@ func oneLine(t core.Text) core.Text {
 	return t
 }
 
+// glyph draws an SVG at size. A nil color inherits the surrounding text color.
+func glyph(svg func() *core.SVG, size core.Points, color func() core.Color) core.Icon {
+	ic := core.Icon{SVGFunc: svg, Style: core.Style{Width: core.Pt(size), Height: core.Pt(size)}}
+	if color != nil {
+		ic.StyleFunc = func() core.Style { return core.Style{Color: color()} }
+	}
+	return ic
+}
+
 // icon draws a glyph in a color of the theme.
 func icon(cx *core.Scope, svg func() *core.SVG, size core.Points, color pick) core.Node {
 	th := theme.Of(cx)
-	return ui.Icon(svg, size, func() core.Color { return color(th) })
+	return glyph(svg, size, func() core.Color { return color(th) })
 }
 
 // press is a pressable view that screen readers know as a button.
@@ -71,7 +80,7 @@ func col(gap core.Points, kids ...core.Node) core.View {
 func spacer() core.Node { return core.View{Style: core.Style{FlexGrow: 1}} }
 
 // fillStyle is the style of a box that takes the room left.
-var fillStyle = core.Style{FlexGrow: 1, FlexShrink: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)}
+var fillStyle = core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), MinHeight: core.Pt(0)}
 
 // cardStyle is the surface of a card: a warm fill with a soft hairline.
 func cardStyle(cx *core.Scope, radius core.Points) func() core.Style {
@@ -94,9 +103,9 @@ func tile(cx *core.Scope, svg func() *core.SVG, kind string, size, radius core.P
 	th := theme.Of(cx)
 	return core.View{
 		Style: core.Style{Width: core.Pt(size), Height: core.Pt(size), CornerRadius: radius, AlignItems: core.AlignCenter,
-			JustifyContent: core.JustifyCenter, FlexShrink: 0},
+			JustifyContent: core.JustifyCenter, FlexShrink: core.NoShrink},
 		StyleFunc: func() core.Style { return core.Style{Background: ui.Alpha(th.KindColor(kind), 0.13)} },
-		Children:  []core.Node{ui.Icon(svg, size*0.5, func() core.Color { return th.KindColor(kind) })},
+		Children:  []core.Node{glyph(svg, size*0.5, func() core.Color { return th.KindColor(kind) })},
 	}
 }
 
@@ -164,8 +173,8 @@ func buttons(kids ...core.Node) core.Node {
 // page frames a tab's content: the room left, with the content kept to a
 // readable width and centered on a wide window.
 func page(cx *core.Scope, kids ...core.Node) core.Node {
-	return core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, MinHeight: core.Pt(0), AlignItems: core.AlignCenter},
-		Children: []core.Node{core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, MinHeight: core.Pt(0), Width: core.Pct(100),
+	return core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), AlignItems: core.AlignCenter},
+		Children: []core.Node{core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Width: core.Pct(100),
 			MaxWidth: core.Pt(theme.ContentMax)}, Children: kids}}}
 }
 
@@ -248,8 +257,8 @@ func (a *App) sheetFrameWithAction(title string, headAction core.Node, body []co
 	contentH := core.NewSignal(cx, core.Points(0))
 	if !wide {
 		// On iOS, keepFocusedClear can scroll the sheet body while the keyboard
-		// begins to open, before EnvKeyboard lifts the sheet; return to the top
-		// once the content fits in the room above the keyboard.
+		// begins to open, before the sheet lifts; return to the top once the
+		// content fits in the room above the keyboard.
 		cx.Effect(func() {
 			kb := cx.Env().KeyboardHeight()
 			ch := contentH.Get()
@@ -261,7 +270,7 @@ func (a *App) sheetFrameWithAction(title string, headAction core.Node, body []co
 	}
 	scroll := core.Scroll{
 		Ref:       scrollRef,
-		Style:     core.Style{FlexShrink: 1, MinHeight: core.Pt(0), MinWidth: core.Pt(0)},
+		Style:     core.Style{FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), MinWidth: core.Pt(0)},
 		StyleFunc: func() core.Style { return core.Style{MaxHeight: core.Pt(scrollMax())} },
 		BehaviorFunc: func() core.ScrollBehavior {
 			ch := contentH.Get()
@@ -325,13 +334,16 @@ func (a *App) sheetFrameWithAction(title string, headAction core.Node, body []co
 	}
 	wrap := core.View{
 		OnPress: dismiss, NoFocus: true, ImportantForAccessibility: core.ImportantNo,
-		Style:   core.Style{Gap: 12},
+		Style: core.Style{Gap: 12},
 		StyleFunc: func() core.Style {
-			safeBottom := cx.Env().SafeArea().Bottom
-			return core.Style{
-				Padding:    core.Edges{Bottom: -safeBottom},
-				PaddingEnv: core.EnvEdges{Bottom: core.EnvKeyboard},
+			env := cx.Env()
+			// NSGo 0.7 lifts a bottom sheet above the keyboard and drops the
+			// sheet's bottom safe-area padding. Keep only the old closed-keyboard
+			// offset that cancelled that safe-area padding.
+			if env.KeyboardHeight() > 0 {
+				return core.Style{}
 			}
+			return core.Style{Padding: core.Edges{Bottom: -env.SafeArea().Bottom}}
 		},
 		Children: kids,
 	}

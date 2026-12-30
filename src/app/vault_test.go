@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -341,5 +342,46 @@ func TestRecheckWithoutAStoreStopsLaterTokensFromQueueing(t *testing.T) {
 	}
 	if tok, ok := b.item("s1"); !ok || tok != "tok" {
 		t.Fatalf("the token did not reach the store once it appeared: %q, %v", tok, ok)
+	}
+}
+
+// The username and password a site is signed in with are kept beside its
+// token, read at startup, and deleted when the user signs out.
+func TestVaultKeepsTheAccountBesideTheToken(t *testing.T) {
+	b := newFakeSecrets(nil)
+	v := newVault(b, nil)
+	if err := v.SetLogin("s1", store.Account{User: "alice", Pass: "secret"}); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, v)
+	raw, ok := b.item("login:s1")
+	if !ok {
+		t.Fatal("the account is not in the store")
+	}
+	var kept store.Account
+	if err := json.Unmarshal([]byte(raw), &kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept.User != "alice" || kept.Pass != "secret" {
+		t.Fatalf("the account kept is %+v", kept)
+	}
+
+	// A later run reads it back with the token.
+	next := newVault(b, nil)
+	preload(t, next, "s1")
+	if acct, ok := next.Login("s1"); !ok || acct.User != "alice" || acct.Pass != "secret" {
+		t.Fatalf("Login after a restart = %+v, %v", acct, ok)
+	}
+
+	// Signing out deletes both.
+	if err := next.Remove("s1"); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, next)
+	if _, ok := b.item("login:s1"); ok {
+		t.Fatal("the account is still in the store after signing out")
+	}
+	if _, ok := next.Login("s1"); ok {
+		t.Fatal("the account is still in memory after signing out")
 	}
 }

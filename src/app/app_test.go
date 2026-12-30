@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 
+	"github.com/HW618/openlist-client/src/internal/browse"
+	"github.com/HW618/openlist-client/src/internal/openlist"
 	"github.com/HW618/openlist-client/src/internal/store"
 )
 
@@ -28,9 +31,15 @@ func TestMain(m *testing.M) {
 // fakeServer is an OpenList server with a tree of folders in memory.
 type fakeServer struct {
 	*httptest.Server
-	mu   sync.Mutex
-	tree map[string][]fakeEntry
-	logs []string
+	mu            sync.Mutex
+	tree          map[string][]fakeEntry
+	logs          []string
+	taskReads     int              // GETs of the admin-only task list
+	offlineUndone []map[string]any // admin unfinished offline tasks; defaults when nil
+	offlineDone   []map[string]any // admin finished offline tasks; defaults when nil
+	loginDelay    time.Duration    // slows sign-ins down, so requests can pile up
+	listDelay     time.Duration    // slows folder reads, so startup can be timed
+	failList      bool             // makes folder reads fail, for refresh errors
 }
 
 type fakeEntry struct {
@@ -52,9 +61,32 @@ func newFakeServer(t *testing.T) *fakeServer {
 	reply := func(w http.ResponseWriter, data any) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success", "data": data})
 	}
+	mux.HandleFunc("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Username, Password string }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.mu.Lock()
+		f.logs = append(f.logs, "login "+req.Username)
+		delay := f.loginDelay
+		f.mu.Unlock()
+		time.Sleep(delay)
+		if req.Username == "alice" && req.Password == "secret" {
+			reply(w, map[string]any{"token": "good"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 400, "message": "wrong username or password"})
+	})
 	mux.HandleFunc("/api/fs/list", func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ Path string }
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.mu.Lock()
+		delay := f.listDelay
+		fail := f.failList
+		f.mu.Unlock()
+		time.Sleep(delay)
+		if fail {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "disk is offline"})
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		items := f.tree[req.Path]
@@ -125,15 +157,36 @@ func newFakeServer(t *testing.T) *fakeServer {
 		reply(w, map[string]any{"tasks": []any{}})
 	})
 	mux.HandleFunc("/api/admin/task/", func(w http.ResponseWriter, r *http.Request) {
+		// alice is no admin, as on a real server: the task list is refused
+		// with 403, not with an expired token. The other tokens stand for
+		// admins, so the offline tests keep their tasks.
+		f.mu.Lock()
+		if r.Method == http.MethodGet {
+			f.taskReads++
+		}
+		f.mu.Unlock()
+		switch r.Header.Get("Authorization") {
+		case "good", "demoted":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 403, "message": "You are not an admin"})
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		var data any = []any{}
 		switch r.URL.Path {
 		case "/api/admin/task/offline_download/undone":
-			data = []map[string]any{{"id": "a", "name": "download a.iso to (/Media)", "state": 1, "status": "[aria2]: downloading", "progress": 42.5}}
+			if f.offlineUndone != nil {
+				data = f.offlineUndone
+			} else {
+				data = []map[string]any{{"id": "a", "name": "download a.iso to (/Media)", "state": 1, "status": "[aria2]: downloading", "progress": 42.5}}
+			}
 		case "/api/admin/task/offline_download/done":
-			data = []map[string]any{{"id": "b", "name": "download b.iso to (/Media)", "state": 7, "error": "disk is full", "progress": 10},
-				{"id": "c", "name": "download c.iso to (/Media)", "state": 2, "progress": 100}}
+			if f.offlineDone != nil {
+				data = f.offlineDone
+			} else {
+				data = []map[string]any{{"id": "b", "name": "download b.iso to (/Media)", "state": 7, "error": "disk is full", "progress": 10},
+					{"id": "c", "name": "download c.iso to (/Media)", "state": 2, "progress": 100}}
+			}
 		}
 		if r.Method == http.MethodPost {
 			f.logs = append(f.logs, "task "+path.Base(r.URL.Path)+" "+r.URL.Query().Get("tid"))
@@ -146,6 +199,10 @@ func newFakeServer(t *testing.T) *fakeServer {
 			reply(w, map[string]any{"id": 3, "username": "alice", "role": 0})
 		case "admin":
 			reply(w, map[string]any{"id": 1, "username": "admin", "role": 2})
+		case "demoted":
+			// Says admin, though the admin-only task list refuses it: the
+			// role can change on the server between the two calls.
+			reply(w, map[string]any{"id": 5, "username": "alice", "role": 2})
 		case "off":
 			reply(w, map[string]any{"id": 4, "username": "bob", "role": 0, "disabled": true})
 		default:
@@ -171,6 +228,13 @@ func (f *fakeServer) log() []string {
 	return slices.Clone(f.logs)
 }
 
+// adminTaskReads is how many times the admin-only task list was asked for.
+func (f *fakeServer) adminTaskReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.taskReads
+}
+
 // seed is saved state with one site on the server.
 func seed(url string) nsgotest.Option { return seedIn(url, "") }
 
@@ -178,6 +242,22 @@ func seed(url string) nsgotest.Option { return seedIn(url, "") }
 func seedIn(url, localDir string) nsgotest.Option {
 	sites, _ := json.Marshal(map[string]any{"version": 1, "value": []store.Site{{ID: "s1", Name: "Home", URL: url, Settings: store.SiteSettings{LocalDir: localDir}}}})
 	return nsgotest.Storage(map[string]string{"sites": string(sites), "currentSite": `{"version":1,"value":"s1"}`})
+}
+
+// seedCachedRoot is seed with the last root listing already on disk.
+func seedCachedRoot(url string) nsgotest.Option {
+	sites, _ := json.Marshal(map[string]any{"version": 1, "value": []store.Site{{ID: "s1", Name: "Home", URL: url}}})
+	cache, _ := json.Marshal(map[string]any{"version": 1, "value": map[string]any{
+		"Order": []string{url + "|/"},
+		"Folders": map[string]any{url + "|/": map[string]any{
+			"Dir": "/", "Provider": "Local",
+			"Items": []map[string]any{
+				{"Name": "Docs", "Path": "/Docs", "IsDir": true},
+				{"Name": "Media", "Path": "/Media", "IsDir": true},
+			},
+		}},
+	}})
+	return nsgotest.Storage(map[string]string{"sites": string(sites), "currentSite": `{"version":1,"value":"s1"}`, "dirCache": string(cache)})
 }
 
 func start(t *testing.T, opts ...nsgotest.Option) *nsgotest.App {
@@ -190,6 +270,21 @@ func startWith(t *testing.T, secrets store.Secrets, opts ...nsgotest.Option) *ns
 	notifyGuide = false
 	t.Cleanup(func() { notifyGuide = prevGuide })
 	return nsgotest.Start(t, func(cx *core.Scope) core.Node { return rootWith(cx, secrets) }, opts...)
+}
+
+// startWithApp is startWith that also hands back the app's state, for what
+// runs off the screen.
+func startWithApp(t *testing.T, secrets store.Secrets, opts ...nsgotest.Option) (*nsgotest.App, *App) {
+	prevGuide := notifyGuide
+	notifyGuide = false
+	t.Cleanup(func() { notifyGuide = prevGuide })
+	var state *App
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		node, a := buildRoot(cx, secrets)
+		state = a
+		return node
+	}, opts...)
+	return app, state
 }
 
 // readOnlyDir is a folder nothing can be written in.
@@ -214,13 +309,49 @@ func TestFirstRunAsksForASite(t *testing.T) {
 
 func TestAddSiteThenBrowse(t *testing.T) {
 	srv := newFakeServer(t)
-	app := start(t)
+	secrets := &store.MemorySecrets{}
+	app := startWith(t, secrets)
 	app.Press("id:add-site")
 	app.Type("id:site-name", "Studio")
 	app.Type("id:site-url", srv.URL)
+	app.Type("id:site-user", "alice")
+	app.Type("id:site-pass", "secret")
 	app.Press("id:site-save")
 	app.WaitFor("id:file-Docs", 2*time.Second)
 	app.WaitFor("id:site-pill >> text:Studio", time.Second)
+	if !slices.Contains(srv.log(), "login alice") {
+		t.Fatal("the site was not signed in to when it was added")
+	}
+	app.WaitUntil(2*time.Second, func() bool {
+		for _, s := range savedSites(t, app) {
+			if s.Name != "Studio" {
+				continue
+			}
+			tok, ok := secrets.Get(s.ID)
+			if !ok || tok != "good" {
+				return false
+			}
+			acct, ok := secrets.Login(s.ID)
+			return ok && acct.User == "alice" && acct.Pass == "secret"
+		}
+		return false
+	})
+}
+
+// savedSites reads the sites the app keeps.
+func savedSites(t *testing.T, app *nsgotest.App) []store.Site {
+	t.Helper()
+	raw, ok := app.Storage().GetItem("sites")
+	if !ok {
+		t.Fatal("no sites are saved")
+	}
+	var v struct {
+		Value []store.Site `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		t.Fatal(err)
+	}
+	return v.Value
 }
 
 func TestBrowsesIntoFoldersAndBack(t *testing.T) {
@@ -400,6 +531,27 @@ func TestPreviewOfUnsupportedFile(t *testing.T) {
 	app.WaitFor("id:preview", time.Second)
 }
 
+func TestPreviewBackClosesPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reduce bool
+	}{
+		{name: "animated"},
+		{name: "reduced motion", reduce: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newFakeServer(t)
+			srv.tree["/"] = append(srv.tree["/"], fakeEntry{Name: "data.bin", Size: 5})
+			app := start(t, seed(srv.URL), nsgotest.Environment(core.Environment{ReduceMotion: tc.reduce}))
+			app.WaitFor("id:file-data.bin", 2*time.Second)
+			app.Press("id:file-data.bin")
+			app.WaitFor("id:preview", time.Second)
+			app.Back()
+			app.WaitForGone("id:preview", time.Second)
+		})
+	}
+}
+
 // TestScreenshots saves the main screens in both appearances when the tests
 // run in a real window (go tool nsgo test -target macos); headless it does
 // nothing.
@@ -510,7 +662,9 @@ func TestParseLinks(t *testing.T) {
 
 func TestTransfersShowOfflineDownloadStatus(t *testing.T) {
 	srv := newFakeServer(t)
-	app := start(t, seed(srv.URL))
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, seed(srv.URL))
 	app.WaitFor("id:file-Docs", 2*time.Second)
 	app.Press("id:tab-transfers")
 	app.WaitFor("text:Offline downloads", 2*time.Second)
@@ -527,7 +681,9 @@ func TestTransfersShowOfflineDownloadStatus(t *testing.T) {
 
 func TestClearFinishedOfflineTasks(t *testing.T) {
 	srv := newFakeServer(t)
-	app := start(t, seed(srv.URL))
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, seed(srv.URL))
 	app.WaitFor("id:file-Docs", 2*time.Second)
 	app.Press("id:tab-transfers")
 	app.WaitFor("id:offline-clear-done", 2*time.Second)
@@ -802,7 +958,7 @@ func TestMkdirRejectsPathTraversal(t *testing.T) {
 	app.Press("role:button New folder")
 	app.Type("id:mkdir-input", "../escape")
 	app.Press("id:mkdir-confirm")
-	app.WaitFor("text:Enter a folder name", time.Second)
+	app.WaitFor("text:Enter a folder name without / or \\", time.Second)
 	if got := srv.log(); len(got) != 0 {
 		t.Fatalf("expected no server mkdir call, got %v", got)
 	}
@@ -883,9 +1039,9 @@ func TestResumedDownloadWaitsForVaultTokens(t *testing.T) {
 func TestOfflineTaskNameStripsMarkdownLinks(t *testing.T) {
 	for in, want := range map[string]string{
 		"transfer [](/downloads/SimpleHttp/54a70e34-4a7a-41ec-834b-d2b3b74a170e/settings) to [/local](/)": "transfer settings to /local",
-		"transfer [archive.zip](/downloads/aria2/123/archive.zip) to [/Media](/Media)":                  "transfer archive.zip to /Media",
-		"download http://127.0.0.1:5244/api/public/settings to (/local)":                                "download http://127.0.0.1:5244/api/public/settings to (/local)",
-		"[aria2]: downloading":                                                                          "[aria2]: downloading",
+		"transfer [archive.zip](/downloads/aria2/123/archive.zip) to [/Media](/Media)":                    "transfer archive.zip to /Media",
+		"download http://127.0.0.1:5244/api/public/settings to (/local)":                                  "download http://127.0.0.1:5244/api/public/settings to (/local)",
+		"[aria2]: downloading": "[aria2]: downloading",
 	} {
 		if got := offlineTaskName(in); got != want {
 			t.Errorf("offlineTaskName(%q) = %q, want %q", in, got, want)
@@ -1037,4 +1193,503 @@ func TestDesktopLocalDirUsesFolderPickerNotTextInput(t *testing.T) {
 	app.WaitUntil(time.Second, func() bool {
 		return len(app.DirectoryPicks) == 1 && slices.Contains(app.Texts(), picked)
 	})
+}
+
+// A token that expired is replaced by signing in with the account kept for
+// the site, so the user is not asked for anything.
+func TestExpiredTokenSignsInAgainWithTheSavedLogin(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-settings")
+	app.Press("text:Test")
+	app.WaitFor("text:"+srv.URL+" · Signed in as alice · User", 2*time.Second)
+	app.WaitFor("text:Home: the sign-in expired and the app signed in again", time.Second)
+	if tok, _ := secrets.Get("s1"); tok != "good" {
+		t.Fatalf("the token kept is %q, want the one the site gave", tok)
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 1 {
+		t.Fatalf("the app signed in %d times, want 1", n)
+	}
+}
+
+// A saved login that no longer works says so, and the sign-in sheet opens
+// with the username already there: typing the new password is enough.
+func TestFailedReloginAsksForThePassword(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "old"})
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-settings")
+	app.Press("text:Test")
+	app.WaitFor("text:"+srv.URL+" · Automatic sign-in failed; enter the password again", 2*time.Second)
+	app.WaitFor("text:Home: automatic sign-in failed. Enter the password.", time.Second)
+	app.Press("role:button Sign in again")
+	app.WaitFor("text:Sign in to this site again", time.Second)
+	app.WaitFor("text:The sign-in expired, and the saved login could not renew it. Enter your password to continue.", time.Second)
+	// The username was filled in from the saved login, so the password alone
+	// is enough.
+	app.Type("id:signin-pass", "secret")
+	app.Press("id:signin-confirm")
+	app.WaitFor("text:Signed in", 2*time.Second)
+	if tok, _ := secrets.Get("s1"); tok != "good" {
+		t.Fatalf("the token kept is %q, want the one the site gave", tok)
+	}
+	if acct, ok := secrets.Login("s1"); !ok || acct.Pass != "secret" {
+		t.Fatalf("the account kept is %+v, %v; want the new password", acct, ok)
+	}
+}
+
+// A site added with an access token keeps no account: the app cannot sign in
+// again by itself, and the token is all it has.
+func TestSiteAddedWithATokenKeepsNoLogin(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	app := startWith(t, secrets)
+	app.Press("id:add-site")
+	app.Type("id:site-name", "Token site")
+	app.Type("id:site-url", srv.URL)
+	app.Press("id:login-mode-token")
+	app.Type("id:site-token", "good")
+	app.Press("id:site-save")
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	saved := savedSites(t, app)
+	if len(saved) != 1 {
+		t.Fatalf("saved %d sites, want 1", len(saved))
+	}
+	if tok, ok := secrets.Get(saved[0].ID); !ok || tok != "good" {
+		t.Fatalf("the token kept is %q, %v", tok, ok)
+	}
+	if _, ok := secrets.Login(saved[0].ID); ok {
+		t.Fatal("a site added with a token kept an account")
+	}
+}
+
+// Requests that meet the expired token together wait for one sign-in, not one
+// each.
+func TestConcurrentRequestsShareOneSignIn(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.loginDelay = 100 * time.Millisecond
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app, state := startWithApp(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+
+	site := store.Site{ID: "s1", Name: "Home", URL: srv.URL}
+	ready := make(chan struct{})
+	tokens, errs := make([]string, 2), make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range tokens {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-ready
+			tokens[i], errs[i] = state.relogin(context.Background(), site, "stale")
+		}(i)
+	}
+	close(ready)
+	wg.Wait()
+	for i := range tokens {
+		if errs[i] != nil || tokens[i] != "good" {
+			t.Fatalf("relogin %d = %q, %v", i, tokens[i], errs[i])
+		}
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 1 {
+		t.Fatalf("the app signed in %d times, want 1", n)
+	}
+}
+
+// A normal account is not an admin: the app does not read the admin-only task
+// list for it at all, and says on the Transfers page why there is nothing to
+// show.
+func TestNormalUserDoesNotReadTheAdminTaskList(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "good")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-transfers")
+	app.WaitFor("text:Sign in with an admin account to see offline download progress.", 2*time.Second)
+	if n := srv.adminTaskReads(); n != 0 {
+		t.Fatalf("the app read the admin-only task list %d times for a normal account, want 0", n)
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 0 {
+		t.Fatalf("the app signed in %d times for a normal account, want 0", n)
+	}
+	if texts := app.Texts(); slices.Contains(texts, "Home: the sign-in expired and the app signed in again") {
+		t.Fatal("a normal account was reported as an expired sign-in")
+	}
+}
+
+// A 403 from the task list says the account is no admin, not that the token
+// expired, as when it was demoted after the role was read: the app must not
+// sign in again for it.
+func TestRefusedAdminTaskListDoesNotSignInAgain(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "demoted")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-transfers")
+	app.WaitFor("text:Sign in with an admin account to see offline download progress.", 2*time.Second)
+	if n := srv.adminTaskReads(); n == 0 {
+		t.Fatal("the task list was not read for an account the site calls an admin")
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 0 {
+		t.Fatalf("the app signed in %d times for a refused admin call, want 0", n)
+	}
+	if texts := app.Texts(); slices.Contains(texts, "Home: the sign-in expired and the app signed in again") {
+		t.Fatal("a refused admin call was reported as an expired sign-in")
+	}
+}
+
+// A token a sign-in just returned is used for the requests that meet the old
+// one: signing in again for each of them, one after another, would flood the
+// screens with sign-in notices.
+func TestReloginReusesTheTokenItJustReturned(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "secret"})
+	app, state := startWithApp(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+
+	site := store.Site{ID: "s1", Name: "Home", URL: srv.URL}
+	for i := 0; i < 3; i++ {
+		tok, err := state.relogin(context.Background(), site, "stale")
+		if err != nil || tok != "good" {
+			t.Fatalf("relogin %d = %q, %v", i, tok, err)
+		}
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 1 {
+		t.Fatalf("the app signed in %d times, want 1", n)
+	}
+}
+
+// A sign-in that failed is not tried again on every request: the site may
+// count the failures and lock the account out.
+func TestFailedReloginWaitsBeforeTryingAgain(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "stale")
+	_ = secrets.SetLogin("s1", store.Account{User: "alice", Pass: "wrong"})
+	app, state := startWithApp(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+
+	site := store.Site{ID: "s1", Name: "Home", URL: srv.URL}
+	for i := 0; i < 3; i++ {
+		if _, err := state.relogin(context.Background(), site, "stale"); err == nil {
+			t.Fatalf("relogin %d succeeded with a wrong password", i)
+		}
+	}
+	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 1 {
+		t.Fatalf("the app signed in %d times after a failed sign-in, want 1", n)
+	}
+}
+
+func timeUntil(t *testing.T, app *nsgotest.App, sel string, limit time.Duration) time.Duration {
+	t.Helper()
+	start := time.Now()
+	app.WaitFor(sel, limit)
+	return time.Since(start)
+}
+
+func TestStartupWaitsForTheFolderRead(t *testing.T) {
+	const delay = 600 * time.Millisecond
+	srv := newFakeServer(t)
+	srv.listDelay = delay
+	app := start(t, seed(srv.URL))
+	took := timeUntil(t, app, "id:file-Docs", 3*time.Second)
+	t.Logf("cold start with a %s folder read showed Docs in %s", delay, took)
+	if took < delay-50*time.Millisecond {
+		t.Fatalf("Docs appeared in %s, before the delayed folder read finished", took)
+	}
+}
+
+func TestStartupWaitsForTheSecureStore(t *testing.T) {
+	const delay = 600 * time.Millisecond
+	srv := newFakeServer(t)
+	b := newFakeSecrets(map[string]string{"s1": "good"})
+	b.gate = make(chan struct{})
+	go func() {
+		time.Sleep(delay)
+		close(b.gate)
+	}()
+	app := startWith(t, newVault(b, nil), seed(srv.URL))
+	took := timeUntil(t, app, "id:file-Docs", 3*time.Second)
+	t.Logf("start with a %s secure-store read showed Docs in %s", delay, took)
+	if took < delay-50*time.Millisecond {
+		t.Fatalf("Docs appeared in %s, before the secure store answered", took)
+	}
+}
+
+func TestSavedFolderShowsBeforeTheFolderRead(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.listDelay = 600 * time.Millisecond
+	app := start(t, seedCachedRoot(srv.URL))
+	took := timeUntil(t, app, "id:file-Docs", time.Second)
+	t.Logf("restart with a saved folder and a 600ms read showed Docs in %s", took)
+	if took >= 400*time.Millisecond {
+		t.Fatalf("Docs waited %s for the folder read, want the saved listing first", took)
+	}
+}
+
+func TestSavedFolderShowsBeforeTheSecureStore(t *testing.T) {
+	srv := newFakeServer(t)
+	b := newFakeSecrets(map[string]string{"s1": "good"})
+	b.gate = make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-b.gate:
+		default:
+			close(b.gate)
+		}
+	})
+	app := startWith(t, newVault(b, nil), seedCachedRoot(srv.URL))
+	took := timeUntil(t, app, "id:file-Docs", time.Second)
+	t.Logf("restart with a saved folder and a blocked secure store showed Docs in %s", took)
+	if took >= 400*time.Millisecond {
+		t.Fatalf("Docs waited %s for the secure store, want the saved listing first", took)
+	}
+}
+
+func TestFolderReadIsKeptForTheNextStart(t *testing.T) {
+	srv := newFakeServer(t)
+	app, state := startWithApp(t, &store.MemorySecrets{}, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.WaitUntil(time.Second, func() bool {
+		saved := state.cacheStore.GetUntracked()
+		_, ok := saved.Folders[srv.URL+"|/"]
+		return ok
+	})
+}
+
+func TestVaultWaitWithoutCacheShowsLoading(t *testing.T) {
+	srv := newFakeServer(t)
+	b := newFakeSecrets(map[string]string{"s1": "good"})
+	b.gate = make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-b.gate:
+		default:
+			close(b.gate)
+		}
+	})
+	app := startWith(t, newVault(b, nil), seed(srv.URL))
+	app.WaitUntil(time.Second, func() bool {
+		for _, s := range app.Texts() {
+			if s == "Loading..." {
+				return true
+			}
+		}
+		return false
+	})
+	for _, s := range app.Texts() {
+		if s == "Docs" {
+			t.Fatal("the folder was shown before the store answered")
+		}
+	}
+}
+
+func TestBackGoesToTheParentFolder(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:file-Docs")
+	app.WaitFor("id:file-notes.txt", 2*time.Second)
+	app.Back()
+	app.WaitFor("id:file-Docs", 2*time.Second)
+}
+
+func TestRefreshFailureIsNotCalledARefresh(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	srv.mu.Lock()
+	srv.failList = true
+	srv.mu.Unlock()
+	app.Press("id:fab")
+	app.WaitFor("text:Refresh folder", time.Second)
+	app.Press("text:Refresh folder")
+	app.WaitFor("text:disk is offline", 3*time.Second)
+	for _, s := range app.Texts() {
+		if s == "Folder refreshed" {
+			t.Fatal("a failed refresh was announced as a success")
+		}
+	}
+}
+
+func TestFetchPreviewReadsImageBytes(t *testing.T) {
+	srv := newFakeServer(t)
+	d, err := fetchPreview(context.Background(), previewReq{
+		Client: &openlist.Client{BaseURL: srv.URL},
+		Item:   browse.Item{Name: "photo.jpg", Path: "/Docs/photo.jpg"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(d.Image) != "hello, world" {
+		t.Fatalf("preview image bytes = %q, want the file body", d.Image)
+	}
+}
+
+func TestErrTextHidesDialErrors(t *testing.T) {
+	err := errors.New(`Post "http://10.0.2.2:5244/api/fs/mkdir": dial tcp 10.0.2.2:5244: connect: connection refused`)
+	if got := errText(nil, err); got != "Could not reach the server" {
+		t.Fatalf("errText = %q", got)
+	}
+}
+
+func TestBackFromSettingsReturnsToFiles(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-settings")
+	app.WaitFor("text:Sites and settings", time.Second)
+	app.Back()
+	app.WaitFor("id:file-Docs", 2*time.Second)
+}
+
+func TestNewFileRejectsSlashInTheName(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:fab")
+	app.Press("role:button New file")
+	app.Type("id:newfile-name", "a/b.txt")
+	app.Press("id:newfile-confirm")
+	app.WaitFor(`text:Enter a file name without / or \`, time.Second)
+}
+
+func TestSiteAuthHeadersStayOnTheSiteHost(t *testing.T) {
+	base := "https://pan.example.com"
+	if got := siteAuthHeaders(base, base+"/p/a.mp4", "tok"); got["Authorization"] != "tok" {
+		t.Fatalf("same host headers = %v", got)
+	}
+	if got := siteAuthHeaders(base, "https://cdn.example/a.mp4", "tok"); got != nil {
+		t.Fatalf("CDN headers = %v, want none", got)
+	}
+	if got := siteAuthHeaders(base, "http://pan.example.com/p/a.mp4", "tok"); got != nil {
+		t.Fatalf("http downgrade headers = %v, want none", got)
+	}
+}
+
+func TestFileListKeepsOrderAfterLeavingTab(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.WaitFor("id:file-Media", time.Second)
+	before := listedNames(app.Texts(), "Docs", "Media")
+	if !slices.Equal(before, []string{"Docs", "Media"}) {
+		t.Fatalf("root order = %v, want Docs then Media", before)
+	}
+	app.Press("id:tab-settings")
+	app.WaitFor("text:Sites and settings", time.Second)
+	app.Press("id:tab-files")
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	after := listedNames(app.Texts(), "Docs", "Media")
+	if !slices.Equal(after, before) {
+		t.Fatalf("root order after leaving Files = %v, want %v", after, before)
+	}
+}
+
+func listedNames(texts []string, names ...string) []string {
+	want := map[string]bool{}
+	for _, n := range names {
+		want[n] = true
+	}
+	var got []string
+	for _, s := range texts {
+		if want[s] {
+			got = append(got, s)
+		}
+	}
+	return got
+}
+
+func TestOfflineSuccessRefreshesCurrentFolder(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Media", 2*time.Second)
+	app.Press("id:file-Media")
+	app.WaitFor("id:file-movie.mp4", 2*time.Second)
+	app.WaitUntil(3*time.Second, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.taskReads >= 1
+	})
+	srv.mu.Lock()
+	srv.offlineUndone = []map[string]any{}
+	srv.offlineDone = []map[string]any{
+		{"id": "a", "name": "download a.iso to (/Media)", "state": 2, "progress": 100},
+		{"id": "b", "name": "download b.iso to (/Media)", "state": 7, "error": "disk is full", "progress": 10},
+		{"id": "c", "name": "download c.iso to (/Media)", "state": 2, "progress": 100},
+	}
+	srv.tree["/Media"] = append(srv.tree["/Media"], fakeEntry{Name: "landed.iso", Size: 9})
+	srv.mu.Unlock()
+	app.WaitFor("id:file-landed.iso", 8*time.Second)
+}
+
+func TestTransferBannerCountsLocalTransfersOnly(t *testing.T) {
+	srv := newFakeServer(t)
+	dir := t.TempDir()
+	prefs, _ := json.Marshal(map[string]any{"version": 1, "value": store.Prefs{
+		View: store.ViewList, Sort: store.SortName,
+		Notifications: store.NotifyPrefs{Set: true, Master: true, Asked: true, Requested: true},
+	}})
+	sites, _ := json.Marshal(map[string]any{"version": 1, "value": []store.Site{
+		{ID: "s1", Name: "Home", URL: srv.URL, Settings: store.SiteSettings{LocalDir: dir}},
+	}})
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, nsgotest.Storage(map[string]string{
+		"sites": string(sites), "currentSite": `{"version":1,"value":"s1"}`, "prefs": string(prefs),
+	}))
+	app.NotificationPermission = core.NotificationsGranted
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:file-Docs")
+	app.WaitFor("id:file-notes.txt", 2*time.Second)
+	app.LongPress("id:file-notes.txt")
+	app.Press("id:batch-download")
+	app.WaitUntil(5*time.Second, func() bool {
+		b, err := os.ReadFile(filepath.Join(dir, "notes.txt"))
+		return err == nil && string(b) == "hello, world"
+	})
+	app.WaitUntil(3*time.Second, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.taskReads >= 1
+	})
+	srv.mu.Lock()
+	srv.offlineUndone = []map[string]any{}
+	srv.offlineDone = []map[string]any{
+		{"id": "a", "name": "download a.iso to (/Media)", "state": 2, "progress": 100},
+		{"id": "b", "name": "download b.iso to (/Media)", "state": 7, "error": "disk is full", "progress": 10},
+		{"id": "c", "name": "download c.iso to (/Media)", "state": 2, "progress": 100},
+	}
+	srv.mu.Unlock()
+	app.WaitUntil(8*time.Second, func() bool {
+		for _, n := range app.Notifications {
+			if strings.Contains(n.Title, "a.iso") {
+				return true
+			}
+		}
+		return false
+	})
+	app.Press("id:tab-transfers")
+	app.WaitFor("id:transfer-banner", 2*time.Second)
+	app.WaitFor("text:1 task completed", time.Second)
+	if app.Exists("text:2 tasks completed") {
+		t.Fatal("transfer banner counted an offline task")
+	}
 }

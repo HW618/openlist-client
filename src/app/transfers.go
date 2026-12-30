@@ -60,7 +60,10 @@ func (a *App) transfersPage(cx *core.Scope) core.Node {
 			a.offlineSection(cx),
 			core.Each(shown.Get, func(t transfer.Task) string { return t.ID },
 				func(cx *core.Scope, task func() transfer.Task, _ func() int) core.Node { return a.taskCard(cx, task) })}}}}
-	empty := core.Show{When: func() bool { return len(shown.Get()) == 0 && len(a.offlineShown()) == 0 && a.offline.Get().Err == "" }, Then: func(cx *core.Scope) core.Node {
+	empty := core.Show{When: func() bool {
+		st := a.offline.Get()
+		return len(shown.Get()) == 0 && len(a.offlineShown()) == 0 && !st.Admin && st.Err == ""
+	}, Then: func(cx *core.Scope) core.Node {
 		return emptyState(cx, lucide.ArrowLeftRight, locales.TransfersEmptyTitle(cx), locales.TransfersEmptyDesc(cx), nil)
 	}, Else: func(cx *core.Scope) core.Node { return list }}
 	return page(cx,
@@ -202,7 +205,7 @@ func (a *App) taskCard(cx *core.Scope, task func() transfer.Task) core.Node {
 	act := func(svg func() *core.SVG, label string, run func()) core.Node {
 		return ui.IconButton{Icon: svg, Label: label, OnPress: run, Size: 36, IconSize: 18}
 	}
-	actions := core.View{Style: core.Style{Direction: core.Row, Gap: 2, FlexShrink: 0}, Children: []core.Node{
+	actions := core.View{Style: core.Style{Direction: core.Row, Gap: 2, FlexShrink: core.NoShrink}, Children: []core.Node{
 		core.Show{When: func() bool { return task().Status == transfer.Active }, Then: func(cx *core.Scope) core.Node {
 			return act(lucide.Pause, locales.Pause(cx), func() { a.engine.Pause(id); a.syncTasks() })
 		}},

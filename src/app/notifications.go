@@ -55,6 +55,24 @@ var isAndroidProgressNotify = func() bool {
 
 var startProgressActivity = widget.StartActivity
 
+// dataSyncSession is the Android dataSync keep-alive handle, so tests can
+// stand in for the platform service.
+type dataSyncSession interface {
+	Update(mobile.DataSyncNotification)
+	Stop()
+}
+
+var (
+	// startDataSync keeps the Go transfer engine alive while Android
+	// backgrounds the app. Tests replace it.
+	startDataSync = func(opts mobile.DataSyncOptions) (dataSyncSession, error) {
+		return mobile.StartDataSync(opts)
+	}
+	// dataSyncSupported reports whether the built app declares the dataSync
+	// foreground service.
+	dataSyncSupported = mobile.DataSyncSupported
+)
+
 // bindNotifications registers press handling for notification IDs and cleans up
 // any leftover progress notifications or Live Activities from an earlier run.
 func (a *App) bindNotifications() {
@@ -394,11 +412,16 @@ func (a *App) notifyOfflineOutcomes(siteID string, list []openlist.OfflineTask, 
 	}
 	var entries []notifyEntry
 	alive := make(map[string]bool, len(list))
+	landed := false
 	for _, t := range list {
 		key := offlineSeenKey(siteID, t)
 		alive[key] = true
 		prev, seen := a.offlineSeen[key]
 		a.offlineSeen[key] = t.State
+		newlyDone := t.State == openlist.TaskSucceeded && ((seen && prev != t.State) || (!seen && baselineReady))
+		if newlyDone {
+			landed = true
+		}
 		if !seen {
 			if !baselineReady || !t.Finished() {
 				continue
@@ -420,6 +443,9 @@ func (a *App) notifyOfflineOutcomes(siteID string, list []openlist.OfflineTask, 
 		}
 	}
 	a.emitNotifications(entries)
+	if landed && a.listing != nil {
+		a.listing.Refetch()
+	}
 }
 
 // updateBadgeAndProgress sets the icon badge (active+failed), Dock/taskbar progress,
@@ -488,13 +514,74 @@ func (a *App) endAndroidProgressNotification() {
 	a.progressNotifyAt = time.Time{}
 }
 
-func (a *App) syncAndroidProgressNotification(snap []transfer.Task) {
-	if !a.prefs.GetUntracked().NotifyMaster() {
-		a.endAndroidProgressNotification()
+// syncDataSync starts, updates or stops Android's dataSync foreground service,
+// which keeps the Go transfer engine running while the app is in the
+// background. The service shows the only transfer progress notification there.
+func (a *App) syncDataSync(n mobile.DataSyncNotification, active bool) {
+	if !isAndroidProgressNotify() || !dataSyncSupported() {
 		return
 	}
-	active, sig, title, body, _, _, pct, _, _ := a.buildProgressSummary(snap)
 	if !active {
+		if a.dataSync != nil {
+			a.dataSync.Stop()
+			a.dataSync = nil
+		}
+		a.dataSyncFailed = false
+		return
+	}
+	if a.dataSync != nil {
+		a.dataSync.Update(n)
+		return
+	}
+	if a.dataSyncFailed {
+		return
+	}
+	if a.inBackground.Load() {
+		// Android starts a foreground service only while the app is active;
+		// the next foreground sync starts it.
+		return
+	}
+	ds, err := startDataSync(mobile.DataSyncOptions{
+		Notification: n,
+		WakeLock:     true,
+		OnTimeout:    func() { a.cx.Post(a.pauseForDataSyncTimeout) },
+	})
+	if err != nil {
+		a.dataSyncFailed = true
+		return
+	}
+	a.dataSync = ds
+}
+
+// pauseForDataSyncTimeout saves the progress of active transfers when Android
+// ends the dataSync foreground service at its time limit, so they resume.
+func (a *App) pauseForDataSyncTimeout() {
+	for _, t := range a.engine.Snapshot() {
+		if t.Status == transfer.Active {
+			a.engine.Pause(t.ID)
+		}
+	}
+	a.syncTasks()
+}
+
+func (a *App) syncAndroidProgressNotification(snap []transfer.Task) {
+	notify := a.prefs.GetUntracked().NotifyMaster()
+	active, sig, title, body, _, _, pct, _, showProgress := a.buildProgressSummary(snap)
+	a.syncDataSync(mobile.DataSyncNotification{
+		Title:         title,
+		Body:          body,
+		Current:       int64(max(pct, 0)),
+		Total:         100,
+		Indeterminate: !showProgress,
+	}, active && notify)
+	if a.dataSync != nil {
+		// The foreground service shows the only progress notification there.
+		if a.progressNotifyShown {
+			a.endAndroidProgressNotification()
+		}
+		return
+	}
+	if !notify || !active {
 		a.endAndroidProgressNotification()
 		return
 	}
@@ -773,29 +860,44 @@ func (a *App) syncTransferBanner(snap []transfer.Task) {
 			bannerProgress = float32(pct)
 		}
 		a.transferBanner.Set(transferBannerState{
-			Visible:      true,
-			Ongoing:      true,
-			Heading:      locales.TransferBannerProgressHeading(a.cx),
-			Status:       status,
-			Title:        title,
-			Body:         body,
+			Visible: true,
+			Ongoing: true,
+			Heading: locales.TransferBannerProgressHeading(a.cx),
+			Status:  status,
+			Title:   title,
+			Body:    body,
 			// ui.Progress expects 0–100; Live Activity keeps the 0–1 fraction.
 			Progress:     bannerProgress,
 			ShowProgress: showProgress,
 		})
 		return
 	}
-	if a.notifyCount > 0 {
-		sumSig := "sum:" + strconv.Itoa(a.notifyCount) + ":" + strconv.Itoa(a.notifyOK) + ":" + strconv.Itoa(a.notifyFail)
+	done, fail, dlBytes, ulBytes := transferOutcomes(snap)
+	if a.notifyCount > 0 && done+fail > 0 {
+		sumSig := "sum:" + strconv.Itoa(done) + ":" + strconv.Itoa(fail) + ":" + strconv.FormatInt(dlBytes, 10) + ":" + strconv.FormatInt(ulBytes, 10)
 		if a.bannerDismissedSig == sumSig {
 			a.transferBanner.Set(transferBannerState{})
 			return
 		}
-		var dlBytes, ulBytes int64
-		for _, t := range snap {
-			if t.Status != transfer.Done {
-				continue
-			}
+		a.transferBanner.Set(transferBannerState{
+			Visible: true,
+			Ongoing: false,
+			Heading: locales.TransferBannerSummaryHeading(a.cx),
+			Title:   transferSummaryTitle(a.cx, done, fail),
+			Body:    locales.TransferBannerSummaryBody(a.cx, browse.Size(dlBytes), browse.Size(ulBytes)),
+		})
+		return
+	}
+	a.transferBanner.Set(transferBannerState{})
+}
+
+// transferOutcomes counts finished local uploads and downloads. Offline tasks
+// are left out: the Transfers banner's byte line only covers these transfers.
+func transferOutcomes(snap []transfer.Task) (done, fail int, dlBytes, ulBytes int64) {
+	for _, t := range snap {
+		switch t.Status {
+		case transfer.Done:
+			done++
 			sz := t.Total
 			if sz <= 0 {
 				sz = t.Done
@@ -805,17 +907,22 @@ func (a *App) syncTransferBanner(snap []transfer.Task) {
 			} else {
 				dlBytes += sz
 			}
+		case transfer.Failed:
+			fail++
 		}
-		a.transferBanner.Set(transferBannerState{
-			Visible: true,
-			Ongoing: false,
-			Heading: locales.TransferBannerSummaryHeading(a.cx),
-			Title:   a.summaryNotificationTitle(),
-			Body:    locales.TransferBannerSummaryBody(a.cx, browse.Size(dlBytes), browse.Size(ulBytes)),
-		})
-		return
 	}
-	a.transferBanner.Set(transferBannerState{})
+	return done, fail, dlBytes, ulBytes
+}
+
+func transferSummaryTitle(cx *core.Scope, done, fail int) string {
+	switch {
+	case done > 0 && fail > 0:
+		return locales.NotifySummaryMixed(cx, done+fail, strconv.Itoa(done), strconv.Itoa(fail))
+	case fail > 0:
+		return locales.NotifySummaryFailed(cx, fail)
+	default:
+		return locales.NotifySummaryDone(cx, done)
+	}
 }
 
 func (a *App) dismissTransferBanner() {
@@ -828,8 +935,8 @@ func (a *App) dismissTransferBanner() {
 		a.transferBanner.Set(transferBannerState{})
 		return
 	}
-	if a.notifyCount > 0 {
-		a.bannerDismissedSig = "sum:" + strconv.Itoa(a.notifyCount) + ":" + strconv.Itoa(a.notifyOK) + ":" + strconv.Itoa(a.notifyFail)
+	if done, fail, dlBytes, ulBytes := transferOutcomes(snap); done+fail > 0 {
+		a.bannerDismissedSig = "sum:" + strconv.Itoa(done) + ":" + strconv.Itoa(fail) + ":" + strconv.FormatInt(dlBytes, 10) + ":" + strconv.FormatInt(ulBytes, 10)
 	}
 	a.clearNotificationBatch()
 }

@@ -285,6 +285,9 @@ func TestNotifyOfflineOutcomesNotifiesFastFinishAfterBaseline(t *testing.T) {
 		}
 		reply(w, []any{})
 	})
+	mux.HandleFunc("/api/me", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, map[string]any{"id": 1, "username": "admin", "role": 2})
+	})
 	srv := httptest.NewServer(cors(mux))
 	t.Cleanup(srv.Close)
 
@@ -293,7 +296,9 @@ func TestNotifyOfflineOutcomesNotifiesFastFinishAfterBaseline(t *testing.T) {
 		Notifications: store.NotifyPrefs{Set: true, Master: true, Success: true, Failure: true, Asked: true},
 	}})
 	sites, _ := json.Marshal(map[string]any{"version": 1, "value": []store.Site{{ID: "s1", Name: "Home", URL: srv.URL}}})
-	app := start(t, nsgotest.Storage(map[string]string{
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, nsgotest.Storage(map[string]string{
 		"sites": string(sites), "currentSite": `{"version":1,"value":"s1"}`, "prefs": string(prefs),
 	}))
 	app.NotificationPermission = core.NotificationsGranted
@@ -364,6 +369,9 @@ func TestNotificationsAlwaysNotifyAndCollapseWhenTooMany(t *testing.T) {
 		}
 		reply(w, []any{})
 	})
+	mux.HandleFunc("/api/me", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, map[string]any{"id": 1, "username": "admin", "role": 2})
+	})
 	srv := httptest.NewServer(cors(mux))
 	t.Cleanup(srv.Close)
 
@@ -373,7 +381,9 @@ func TestNotificationsAlwaysNotifyAndCollapseWhenTooMany(t *testing.T) {
 		Notifications: store.NotifyPrefs{Set: true, Master: true, Success: false, Failure: false, Asked: true},
 	}})
 	sites, _ := json.Marshal(map[string]any{"version": 1, "value": []store.Site{{ID: "s1", Name: "Home", URL: srv.URL}}})
-	app := start(t, nsgotest.Storage(map[string]string{
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, nsgotest.Storage(map[string]string{
 		"sites": string(sites), "currentSite": `{"version":1,"value":"s1"}`, "prefs": string(prefs),
 	}))
 	app.NotificationPermission = core.NotificationsGranted
@@ -585,6 +595,12 @@ func TestLiveActivityOffWhenMasterDisabled(t *testing.T) {
 		t.Fatalf("master off should not start live activity, got %+v", acts)
 	}
 	close(hold)
+	// Let the download the server was holding finish before the temporary
+	// folder goes: it is still writing into it.
+	app.WaitUntil(2*time.Second, func() bool {
+		st, err := os.Stat(filepath.Join(dir, "slow.bin"))
+		return err == nil && st.Size() == 100
+	})
 }
 
 func TestTransferPromptsNotificationPermissionWhenAskedButNotRequested(t *testing.T) {

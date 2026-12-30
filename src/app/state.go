@@ -94,6 +94,12 @@ type listResult struct {
 	Provider string
 }
 
+// diskDirCache is the folder listing kept on disk between launches.
+type diskDirCache struct {
+	Order   []string
+	Folders map[string]listResult
+}
+
 // listReq says which folder to read, with the client to read it.
 type listReq struct {
 	Client *openlist.Client
@@ -128,17 +134,18 @@ const searchBudget = 20 * time.Second
 type previewData struct {
 	Object openlist.Object
 	Text   string
+	Image  []byte
 	Large  bool
 }
 
 // transferBannerState is the inline notice shown inside the Transfers page.
 type transferBannerState struct {
-	Visible      bool
-	Ongoing      bool
-	Heading      string
-	Status       string
-	Title        string
-	Body         string
+	Visible bool
+	Ongoing bool
+	Heading string
+	Status  string
+	Title   string
+	Body    string
 	// Progress is 0–100 for ui.Progress (not the Live Activity 0–1 fraction).
 	Progress     float32
 	ShowProgress bool
@@ -155,6 +162,9 @@ type siteStatus struct {
 	Auth authState
 	User string
 	Role int
+	// RoleKnown says Role is what the site said, not its zero value: the app
+	// skips the admin-only offline tasks for an account it knows is no admin.
+	RoleKnown bool
 }
 
 // authState is how the account of a site is received by the site.
@@ -169,6 +179,12 @@ const (
 	// authNeedLogin is a site that wants a sign-in the app has not got, or no
 	// longer has, as a token expires.
 	authNeedLogin
+	// authRelogin is a site the app is signing in to again by itself, with
+	// the account it keeps.
+	authRelogin
+	// authReloginFailed is a site where that sign-in failed, as when the
+	// password has changed since; the user has to enter it.
+	authReloginFailed
 	// authDisabled is an account the site has turned off.
 	authDisabled
 )
@@ -176,11 +192,34 @@ const (
 // apiHTTP is the client API calls go through: calls end instead of hanging.
 var apiHTTP = &http.Client{Timeout: 30 * time.Second, CheckRedirect: openlist.CheckRedirect}
 
+// loginHTTP is the client sign-ins go through: unlike apiHTTP it does not
+// follow a redirect to another host, so a password only reaches the site it
+// was entered for.
+var loginHTTP = &http.Client{Timeout: 30 * time.Second, CheckRedirect: sameHostRedirect}
+
+// sameHostRedirect stops a sign-in from being sent anywhere but its site.
+func sameHostRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("openlist: too many redirects")
+	}
+	first := via[0].URL
+	if !strings.EqualFold(req.URL.Host, first.Host) {
+		return errors.New("openlist: a sign-in redirect to another host is refused")
+	}
+	if strings.EqualFold(first.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return errors.New("openlist: a sign-in redirect to http is refused")
+	}
+	return nil
+}
+
 // App is the state of the whole app.
 type App struct {
 	cx      *core.Scope
 	secrets store.Secrets
-	toaster *ui.Toaster
+	// accounts is secrets when it keeps the account of a site too, for
+	// signing in again when a token expires.
+	accounts store.Logins
+	toaster  *ui.Toaster
 
 	tab *core.Signal[int]
 
@@ -195,20 +234,24 @@ type App struct {
 	taskStore  *core.Persisted[[]transfer.Task]
 
 	// The Files page.
-	path       *core.Signal[string]
-	view       *core.Signal[store.ViewMode]
-	sortKey    *core.Signal[store.SortKey]
-	sortDesc   *core.Signal[bool]
-	query      *core.Signal[string]
-	global     *core.Signal[bool]
-	globalText *core.Signal[string]
-	stopQuery  func() bool
-	selecting  *core.Signal[bool]
-	selected   *core.Signal[map[string]bool]
-	listing    *core.Resource[listResult]
-	found      *core.Resource[searchHits]
-	partial    *core.Signal[*searchHits]
-	items      *core.Memo[[]browse.Item]
+	path         *core.Signal[string]
+	view         *core.Signal[store.ViewMode]
+	sortKey      *core.Signal[store.SortKey]
+	sortDesc     *core.Signal[bool]
+	query        *core.Signal[string]
+	global       *core.Signal[bool]
+	globalText   *core.Signal[string]
+	stopQuery    func() bool
+	selecting    *core.Signal[bool]
+	selected     *core.Signal[map[string]bool]
+	listing      *core.Resource[listResult]
+	refreshToast bool
+	found        *core.Resource[searchHits]
+	partial      *core.Signal[*searchHits]
+	items        *core.Memo[[]browse.Item]
+	// listEpoch remounts the Android file list after the Files tab was hidden;
+	// a kept-alive virtualized list otherwise comes back with its rows scrambled.
+	listEpoch *core.Signal[int]
 
 	// Panels.
 	sheet      *core.Signal[sheetState]
@@ -239,7 +282,7 @@ type App struct {
 	filter             *core.Signal[string]
 	offline            *core.Signal[offlineState]
 	webFolders         *core.Signal[map[string]string]
-	probeDir   func(string) error
+	probeDir           func(string) error
 	// canWrite is whether the folder of the current site takes files, as the
 	// last look at it found, where Android tells it in settings.
 	canWrite *core.Signal[bool]
@@ -258,7 +301,7 @@ type App struct {
 	vault *vault
 	// keychainTold is whether the user was told this run of a secure store
 	// the platform lacks.
-	keychainTold bool
+	keychainTold  bool
 	notified      map[string]bool
 	offlineBusy   bool
 	polling       bool
@@ -301,6 +344,11 @@ type App struct {
 	progressNotifyAt     time.Time
 	progressNotifyTimer  bool
 	releaseAwake         func()
+	// dataSync is Android's foreground service that keeps the Go transfer
+	// engine alive, and dataSyncFailed says it could not start this run of
+	// transfers, so the silent notification is used instead.
+	dataSync       dataSyncSession
+	dataSyncFailed bool
 
 	// Desktop tray and window lifecycle.
 	appScope    *core.Scope
@@ -312,11 +360,21 @@ type App struct {
 	status       *core.Signal[map[string]siteStatus]
 	sitesOpen    *core.Signal[bool]
 	cacheVersion *core.Signal[int]
+	cacheStore   *core.Persisted[diskDirCache]
 
 	mu         sync.Mutex
 	clients    map[string]*openlist.Client
 	cache      map[string]listResult
 	cacheOrder []string
+
+	// relogins holds the sign-in in flight for a site, so that the requests
+	// that hit an expired token at once wait for one sign-in, not one each.
+	reloginMu sync.Mutex
+	relogins  map[string]*reloginCall
+	// reloginLast remembers how the last sign-in by itself went for a site,
+	// so a wave of refused requests does not sign in again and again, and a
+	// sign-in that just failed is not tried on every request.
+	reloginLast map[string]reloginRecord
 }
 
 // sigAlways is a signal that tells its readers on every write, for values
@@ -328,8 +386,13 @@ func sigAlways[T any](cx *core.Scope, v T) *core.Signal[T] {
 // newApp builds the state in cx, which is the root scope.
 func newApp(cx *core.Scope, secrets store.Secrets) *App {
 	a := &App{cx: cx, secrets: secrets, clients: map[string]*openlist.Client{}, cache: map[string]listResult{},
-		uploadFile: map[string]core.File{}, uploadSeen: map[string]bool{}, toaster: ui.NewToaster(cx),
+		relogins:    map[string]*reloginCall{},
+		reloginLast: map[string]reloginRecord{},
+		uploadFile:  map[string]core.File{}, uploadSeen: map[string]bool{}, toaster: ui.NewToaster(cx),
 		resumableFail: map[string]bool{}, notifyItemKeys: map[string]bool{}}
+	if l, ok := secrets.(store.Logins); ok {
+		a.accounts = l
+	}
 
 	a.tab = core.NewSignal(cx, tabFiles)
 
@@ -337,6 +400,8 @@ func newApp(cx *core.Scope, secrets store.Secrets) *App {
 	a.idStore = core.NewPersisted(cx, "currentSite", "", core.PersistOptions{Version: 1})
 	a.prefStore = core.NewPersisted(cx, "prefs", store.DefaultPrefs(), core.PersistOptions{Version: 1})
 	a.taskStore = core.NewPersisted[[]transfer.Task](cx, "transfers", nil, core.PersistOptions{Version: 1})
+	a.cacheStore = core.NewPersisted(cx, "dirCache", diskDirCache{}, core.PersistOptions{Version: 1})
+	a.loadCache()
 
 	sites := slices.Clone(a.sitesStore.Get())
 	sitesRelocated := false
@@ -378,6 +443,7 @@ func newApp(cx *core.Scope, secrets store.Secrets) *App {
 	a.query = core.NewSignal(cx, "")
 	a.global = core.NewSignal(cx, false)
 	a.globalText = core.NewSignal(cx, "")
+	a.listEpoch = core.NewSignal(cx, 0)
 	a.selecting = core.NewSignal(cx, false)
 	a.selected = sigAlways(cx, map[string]bool{})
 
@@ -494,7 +560,7 @@ func (a *App) buildResources() {
 			return listReq{Client: c, Dir: a.path.Get()}, true
 		},
 		func(ctx context.Context, r listReq, info core.ResourceInfo) (listResult, error) {
-			return a.fetchDir(ctx, r, info.Refetching)
+			return a.fetchDir(ctx, r, info.Refetching, true)
 		})
 	a.partial = core.NewSignal[*searchHits](cx, nil)
 	a.found = core.NewResource(cx,
@@ -561,7 +627,7 @@ func (a *App) buildResources() {
 			return listReq{Client: c, Dir: a.pickPath.Get()}, true
 		},
 		func(ctx context.Context, r listReq, _ core.ResourceInfo) (listResult, error) {
-			return a.fetchDir(ctx, r, false)
+			return a.fetchDir(ctx, r, false, false)
 		})
 	a.tools = core.NewResource(cx,
 		func() (*openlist.Client, bool) {
@@ -576,9 +642,14 @@ func (a *App) buildResources() {
 const maxDirCache = 128
 
 // fetchDir reads a folder, keeping what it read for the next visit.
-func (a *App) fetchDir(ctx context.Context, r listReq, refresh bool) (listResult, error) {
+// announce is set for the Files page listing, so a picker read cannot
+// swallow or finish a refresh the user asked for there.
+func (a *App) fetchDir(ctx context.Context, r listReq, refresh, announce bool) (listResult, error) {
 	l, err := r.Client.List(ctx, r.Dir, refresh)
 	if err != nil {
+		if announce {
+			a.cx.Post(func() { a.finishRefresh(err) })
+		}
 		return listResult{}, err
 	}
 	res := listResult{Dir: r.Dir, Provider: l.Provider, Items: make([]browse.Item, len(l.Entries))}
@@ -597,18 +668,85 @@ func (a *App) fetchDir(ctx context.Context, r listReq, refresh bool) (listResult
 	}
 	a.cache[key] = res
 	a.mu.Unlock()
+	a.cx.Post(func() {
+		a.saveCache()
+		if announce {
+			a.finishRefresh(nil)
+		}
+	})
 	return res, nil
+}
+
+// finishRefresh says how a refresh the user asked for ended.
+func (a *App) finishRefresh(err error) {
+	if !a.refreshToast {
+		return
+	}
+	a.refreshToast = false
+	if err != nil {
+		a.fail(err)
+		return
+	}
+	a.toast(locales.ToastRefreshed(a.cx))
+}
+
+// loadCache puts the folders kept from the last run into memory, so the
+// Files page can show them before the secure store or the server answers.
+func (a *App) loadCache() {
+	saved := a.cacheStore.GetUntracked()
+	if len(saved.Folders) == 0 {
+		return
+	}
+	a.cache = make(map[string]listResult, len(saved.Folders))
+	order := saved.Order
+	if len(order) == 0 {
+		order = make([]string, 0, len(saved.Folders))
+		for key := range saved.Folders {
+			order = append(order, key)
+		}
+	}
+	a.cacheOrder = make([]string, 0, min(len(order), maxDirCache))
+	for _, key := range order {
+		res, ok := saved.Folders[key]
+		if !ok {
+			continue
+		}
+		if len(a.cacheOrder) >= maxDirCache {
+			break
+		}
+		res.Items = slices.Clone(res.Items)
+		a.cache[key] = res
+		a.cacheOrder = append(a.cacheOrder, key)
+	}
+}
+
+// saveCache writes the folders now in memory.
+func (a *App) saveCache() {
+	if a.cacheStore == nil {
+		return
+	}
+	_ = a.cacheStore.Set(a.snapshotCache())
+}
+
+func (a *App) snapshotCache() diskDirCache {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	folders := make(map[string]listResult, len(a.cache))
+	for key, res := range a.cache {
+		folders[key] = res
+	}
+	return diskDirCache{Order: slices.Clone(a.cacheOrder), Folders: folders}
 }
 
 // cached is what the last read of dir on the current site found.
 func (a *App) cached(dir string) (listResult, bool) {
-	c := a.client()
-	if c == nil {
+	s, ok := a.site()
+	if !ok {
 		return listResult{}, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	r, ok := a.cache[c.BaseURL+"|"+dir]
+	r, ok := a.cache[s.URL+"|"+dir]
 	return r, ok
 }
 
@@ -629,8 +767,35 @@ func (a *App) clearCache() {
 	a.cache = map[string]listResult{}
 	a.cacheOrder = nil
 	a.mu.Unlock()
+	a.saveCache()
 	a.cacheVersion.Update(func(n int) int { return n + 1 })
 	a.listing.Refetch()
+}
+
+// forgetSiteCache drops the folders kept for one site.
+func (a *App) forgetSiteCache(siteURL string) {
+	if siteURL == "" {
+		return
+	}
+	prefix := siteURL + "|"
+	a.mu.Lock()
+	keptOrder := make([]string, 0, len(a.cacheOrder))
+	for _, k := range a.cacheOrder {
+		if strings.HasPrefix(k, prefix) {
+			delete(a.cache, k)
+			continue
+		}
+		keptOrder = append(keptOrder, k)
+	}
+	for k := range a.cache {
+		if strings.HasPrefix(k, prefix) {
+			delete(a.cache, k)
+		}
+	}
+	a.cacheOrder = keptOrder
+	a.mu.Unlock()
+	a.saveCache()
+	a.cacheVersion.Update(func(n int) int { return n + 1 })
 }
 
 // currentItems are the items of the folder the Files page shows: what was
@@ -758,10 +923,27 @@ func (a *App) client() *openlist.Client {
 	return a.clientFor(s)
 }
 
-// clientFor makes the client of a site with the token kept for it.
+// clientFor makes the client of a site with the token kept for it, which
+// signs in again by itself when that token expires and the account is kept.
 func (a *App) clientFor(s store.Site) *openlist.Client {
 	tok, _ := a.secrets.Get(s.ID)
-	return &openlist.Client{BaseURL: s.URL, Token: tok, HTTP: apiHTTP}
+	c := &openlist.Client{BaseURL: s.URL, Token: tok, HTTP: apiHTTP}
+	if a.accounts != nil {
+		c.SetReauth(func(ctx context.Context, rejected string) (string, error) { return a.relogin(ctx, s, rejected) })
+	}
+	return c
+}
+
+// savedLogin is the account kept for a site, for signing in again.
+func (a *App) savedLogin(id string) (store.Account, bool) {
+	if a.accounts == nil {
+		return store.Account{}, false
+	}
+	acct, ok := a.accounts.Login(id)
+	if !ok || strings.TrimSpace(acct.User) == "" || acct.Pass == "" {
+		return store.Account{}, false
+	}
+	return acct, true
 }
 
 // syncClients remembers a client per site for the transfers, which run off
@@ -842,6 +1024,7 @@ func (a *App) removeSite(id string) {
 		}
 	}
 	_ = a.secrets.Remove(id)
+	a.forgetRelogin(id)
 	if isWeb() {
 		webFolderForget(id)
 		a.webFolders.Update(func(m map[string]string) map[string]string { return withoutKey(m, id) })
@@ -852,20 +1035,7 @@ func (a *App) removeSite(id string) {
 		}
 	}
 	a.syncTasks()
-	if removedURL != "" {
-		prefix := removedURL + "|"
-		a.mu.Lock()
-		keptOrder := a.cacheOrder[:0]
-		for _, k := range a.cacheOrder {
-			if strings.HasPrefix(k, prefix) {
-				delete(a.cache, k)
-			} else {
-				keptOrder = append(keptOrder, k)
-			}
-		}
-		a.cacheOrder = keptOrder
-		a.mu.Unlock()
-	}
+	a.forgetSiteCache(removedURL)
 	a.logins.Update(func(n int) int { return n + 1 })
 	a.cx.Batch(func() {
 		stMap := maps_status_clone(a.status.GetUntracked())
@@ -905,6 +1075,35 @@ func (a *App) goTo(dir string) {
 
 // goUp opens the folder above.
 func (a *App) goUp() { a.goTo(openlist.Parent(a.path.GetUntracked())) }
+
+// handleBack is Android's back button and gesture, and Escape, when no
+// preview or panel has already taken it: close the floating menu, leave
+// selection, return to Files from another tab, leave search, then go to
+// the parent folder.
+func (a *App) handleBack() bool {
+	if a.fabOpen.GetUntracked() {
+		a.fabOpen.Set(false)
+		return true
+	}
+	if a.selecting.GetUntracked() {
+		a.endSelect()
+		return true
+	}
+	if a.tab.GetUntracked() != tabFiles {
+		a.selectTab(tabFiles)
+		return true
+	}
+	if strings.TrimSpace(a.query.GetUntracked()) != "" {
+		a.query.Set("")
+		a.commitGlobal()
+		return true
+	}
+	if a.path.GetUntracked() != "/" {
+		a.goUp()
+		return true
+	}
+	return false
+}
 
 // ---- selection ----
 
@@ -986,7 +1185,7 @@ func (a *App) fail(err error) {
 		a.raise([]accessIssue{{Kind: p.Kind, Detail: p.Detail, Target: a.issueTarget(p.Kind)}})
 		return
 	}
-	a.toast(locales.ToastError(a.cx, errText(err)))
+	a.toast(locales.ToastError(a.cx, a.errText(err)))
 }
 
 // issueTarget is what a problem of a kind is about, as far as the current
@@ -1007,13 +1206,48 @@ func (a *App) issueTarget(k access.Kind) string {
 }
 
 // errText is an error in the words to show: the server's message when it
-// gave one.
-func errText(err error) string {
+// gave one, and a short sentence when the server could not be reached.
+func errText(cx *core.Scope, err error) string {
+	if err == nil {
+		return ""
+	}
 	var api *openlist.APIError
 	if errors.As(err, &api) && api.Message != "" {
 		return api.Message
 	}
+	if unreachable(err) {
+		if cx != nil {
+			return locales.Unreachable(cx)
+		}
+		return "Could not reach the server"
+	}
 	return err.Error()
+}
+
+func (a *App) errText(err error) string { return errText(a.cx, err) }
+
+func unreachable(err error) bool {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	msg := strings.ToLower(err.Error())
+	for _, part := range []string{
+		"connection refused",
+		"connection reset",
+		"network is unreachable",
+		"no such host",
+		"i/o timeout",
+		"client.timeout",
+		"tls handshake timeout",
+		"no route to host",
+	} {
+		if strings.Contains(msg, part) {
+			return true
+		}
+	}
+	var netErr interface{ Timeout() bool }
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // goPost runs work off the engine's goroutine and hands its result to done

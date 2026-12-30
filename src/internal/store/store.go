@@ -202,11 +202,27 @@ type Secrets interface {
 	Remove(siteID string) error
 }
 
+// Account is the username and password a site is signed in with. A Secrets
+// that keeps it uses it to sign in again when the token expires, so the user
+// need not type the password again.
+type Account struct {
+	User string `json:"user"`
+	Pass string `json:"pass"`
+}
+
+// Logins is a Secrets that also keeps the account of a site.
+type Logins interface {
+	Login(siteID string) (Account, bool)
+	SetLogin(siteID string, account Account) error
+	RemoveLogin(siteID string) error
+}
+
 // MemorySecrets keeps tokens until the app closes, for where there is no
 // folder to keep them in.
 type MemorySecrets struct {
-	mu sync.Mutex
-	m  map[string]string
+	mu       sync.Mutex
+	m        map[string]string
+	accounts map[string]Account
 }
 
 // Get implements Secrets.
@@ -228,10 +244,39 @@ func (s *MemorySecrets) Set(siteID, token string) error {
 	return nil
 }
 
-// Remove implements Secrets.
+// Remove implements Secrets. It deletes the account kept for the site too, so
+// a signed-out site cannot sign in by itself.
 func (s *MemorySecrets) Remove(siteID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.m, siteID)
+	delete(s.accounts, siteID)
+	return nil
+}
+
+// Login implements Logins.
+func (s *MemorySecrets) Login(siteID string) (Account, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.accounts[siteID]
+	return a, ok
+}
+
+// SetLogin implements Logins.
+func (s *MemorySecrets) SetLogin(siteID string, account Account) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.accounts == nil {
+		s.accounts = map[string]Account{}
+	}
+	s.accounts[siteID] = account
+	return nil
+}
+
+// RemoveLogin implements Logins.
+func (s *MemorySecrets) RemoveLogin(siteID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.accounts, siteID)
 	return nil
 }

@@ -41,7 +41,7 @@ func kindIcon(k openlist.Kind) func() *core.SVG {
 func (a *App) filesPage(cx *core.Scope) core.Node {
 	body := core.View{Style: fillStyle, Children: []core.Node{a.filesBody(cx)}}
 	return core.View{
-		Style:    core.Style{FlexGrow: 1, FlexShrink: 1, MinHeight: core.Pt(0), Position: core.Relative},
+		Style:    core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Position: core.Relative},
 		OnLayout: func(b core.Bounds) { a.fabBox.Set(b.Size) },
 		Children: []core.Node{
 			page(cx,
@@ -80,11 +80,11 @@ func (a *App) siteHeader(cx *core.Scope) core.Node {
 			}
 		},
 		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Padding: core.Symmetric(6, 12), MinHeight: core.Pt(36),
-			CornerRadius: theme.RadiusPill, BorderWidth: 1, MinWidth: core.Pt(0), FlexShrink: 1},
+			CornerRadius: theme.RadiusPill, BorderWidth: 1, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)},
 		StyleFunc: func() core.Style { return core.Style{Background: th.Surface(), BorderColor: th.Border()} },
 		Children: []core.Node{
 			icon(cx, lucide.Server, 16, cAccent),
-			core.View{Style: core.Style{MinWidth: core.Pt(0), FlexShrink: 1}, Children: []core.Node{
+			core.View{Style: core.Style{MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)}, Children: []core.Node{
 				oneLine(txtf(cx, name, theme.TypeSmall.Merge(core.Style{FontWeight: ui.Semibold}), cText)),
 			}},
 			icon(cx, lucide.ChevronDown, 16, cMuted),
@@ -93,14 +93,14 @@ func (a *App) siteHeader(cx *core.Scope) core.Node {
 	addSiteBtn := core.View{
 		Role: core.RoleButton, Label: locales.AddSiteAction(cx), TestID: "header-add-site",
 		OnPress:   func(core.PressEvent) { a.openSheet(sheetState{Kind: sheetAddSite}) },
-		Style:     core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Padding: core.Symmetric(6, 10), MinHeight: core.Pt(36), CornerRadius: theme.RadiusPill, BorderWidth: 1, FlexShrink: 0},
+		Style:     core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Padding: core.Symmetric(6, 10), MinHeight: core.Pt(36), CornerRadius: theme.RadiusPill, BorderWidth: 1, FlexShrink: core.NoShrink},
 		StyleFunc: func() core.Style { return core.Style{Background: th.Surface(), BorderColor: th.Border()} },
 		Children: []core.Node{
 			oneLine(txt(cx, locales.HeaderAddSite(cx), theme.TypeSmall.Merge(core.Style{FontWeight: ui.Semibold}), cAccent)),
 		},
 	}
 	siteGroup := core.View{
-		Style:    core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, MinWidth: core.Pt(0), FlexShrink: 1},
+		Style:    core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)},
 		Children: []core.Node{pill, addSiteBtn},
 	}
 	return header(cx,
@@ -209,7 +209,7 @@ func (a *App) commitGlobal() {
 // toolbar is the path and the buttons that sort and lay out the files.
 func (a *App) toolbar(cx *core.Scope) core.Node {
 	th := theme.Of(cx)
-	crumbs := core.Scroll{Horizontal: true, HideIndicator: true, Style: core.Style{FlexGrow: 1, FlexShrink: 1, MinWidth: core.Pt(0)},
+	crumbs := core.Scroll{Horizontal: true, HideIndicator: true, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
 		Children: []core.Node{
 			core.View{Role: core.RoleGroup, Label: locales.BreadcrumbLabel(cx), Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2},
 				Children: []core.Node{core.Each(
@@ -270,7 +270,7 @@ func (a *App) toolbar(cx *core.Scope) core.Node {
 			return lucide.ChevronDown()
 		}
 		return lucide.ChevronUp()
-	}, Label: locales.SortToggleLabel(cx), OnPress: func() { a.sortDesc.Update(func(b bool) bool { return !b }) }, Size: 32, IconSize: 16}
+	}, Label: locales.SortDirLabel(cx), OnPress: func() { a.sortDesc.Update(func(b bool) bool { return !b }) }, Size: 32, IconSize: 16}
 	views := ui.IconButton{Icon: func() *core.SVG {
 		if a.view.Get() == store.ViewGrid {
 			return lucide.List()
@@ -301,7 +301,7 @@ func (a *App) metaLine(cx *core.Scope) core.Node {
 			}
 			return s
 		}
-		if r, ok := a.listing.Get(); ok && r.Dir == a.path.Get() && r.Provider != "" {
+		if r, ok := a.listing.Get(); ok && r.Dir == a.path.Get() && r.Provider != "" && !strings.EqualFold(r.Provider, "unknown") {
 			return s + " · " + locales.DriverLabel(cx, r.Provider)
 		}
 		if a.path.Get() == "/" {
@@ -312,6 +312,15 @@ func (a *App) metaLine(cx *core.Scope) core.Node {
 	return core.View{Style: core.Style{Padding: core.Symmetric(4, theme.Space4)}, Children: []core.Node{
 		oneLine(txtf(cx, text, theme.TypeCaption, cMuted)),
 	}}
+}
+
+// siteAuth is what the last test of the current site said of its account.
+func (a *App) siteAuth() authState {
+	s, ok := a.site()
+	if !ok {
+		return authUnknown
+	}
+	return a.status.Get()[s.ID].Auth
 }
 
 // bodyKind is what the middle of the Files page shows.
@@ -332,7 +341,9 @@ func (a *App) bodyKind() string {
 		}
 	} else {
 		switch {
-		case n == 0 && a.listing.Loading():
+		case n == 0 && a.siteAuth() == authRelogin:
+			return "relogin"
+		case n == 0 && (!a.ready.Get() || a.listing.Loading()):
 			return "loading"
 		case n == 0 && a.listing.Err() != nil:
 			return "error"
@@ -359,6 +370,11 @@ func (a *App) filesBody(cx *core.Scope) core.Node {
 				ui.Button{Text: locales.AddSiteAction(cx), Icon: lucide.Plus, OnPress: func() { a.openSheet(sheetState{Kind: sheetAddSite}) }, TestID: "add-site"})
 		}),
 		show("loading", func(cx *core.Scope) core.Node { return loadingView(cx, locales.Loading(cx)) }),
+		show("relogin", func(cx *core.Scope) core.Node {
+			return emptyStateFunc(cx, lucide.CircleAlert, locales.FilesReloginTitle(cx),
+				func() string { return locales.FilesReloginDesc(cx) },
+				ui.Button{Text: locales.FilesReloginButton(cx), Variant: ui.ButtonSecondary, Disabled: func() bool { return true }})
+		}),
 		show("error", func(cx *core.Scope) core.Node { return a.errorView(cx) }),
 		show("empty", func(cx *core.Scope) core.Node {
 			return emptyState(cx, lucide.FolderOpen, locales.EmptyDirTitle(cx), locales.EmptyDirDesc(cx), nil)
@@ -379,15 +395,19 @@ func (a *App) errorView(cx *core.Scope) core.Node {
 		}
 		return a.listing.Err()
 	}
+	failed := func() bool { return a.siteAuth() == authReloginFailed }
 	desc := func() string {
 		e := err()
 		if e == nil {
 			return ""
 		}
 		if openlist.Unauthorized(e) {
+			if failed() {
+				return locales.FilesReloginFailedDesc(cx)
+			}
 			return locales.NeedLoginDesc(cx)
 		}
-		return errText(e)
+		return errText(cx, e)
 	}
 	retry := ui.Button{Text: locales.Retry(cx), Variant: ui.ButtonSecondary, OnPress: func() {
 		if strings.TrimSpace(a.query.GetUntracked()) != "" {
@@ -397,9 +417,17 @@ func (a *App) errorView(cx *core.Scope) core.Node {
 		}
 	}, TestID: "retry"}
 	login := core.Show{When: func() bool { e := err(); return e != nil && openlist.Unauthorized(e) }, Then: func(cx *core.Scope) core.Node {
-		return ui.Button{Text: locales.SignInAction(cx), OnPress: func() { a.openSheet(sheetState{Kind: sheetSignIn}) }}
+		label := locales.SignInAction(cx)
+		if failed() {
+			label = locales.SignInAgainAction(cx)
+		}
+		return ui.Button{Text: label, OnPress: func() { a.openSheet(sheetState{Kind: sheetSignIn}) }}
 	}}
-	return emptyStateFunc(cx, lucide.CircleAlert, locales.LoadFailed(cx), desc, buttons(retry, login))
+	title := locales.LoadFailed(cx)
+	if failed() {
+		title = locales.FilesReloginFailedTitle(cx)
+	}
+	return emptyStateFunc(cx, lucide.CircleAlert, title, desc, buttons(retry, login))
 }
 
 // itemKey names an item together with what is shown of it, so a row is built
@@ -416,20 +444,25 @@ func itemKey(it browse.Item) string {
 
 // fileList is the files as rows, built as they come into view. The list is
 // built again whenever the items change, which a list does not notice by
-// itself when their number stays the same.
+// itself when their number stays the same, and whenever the Files tab is
+// shown again, because a hidden Android list can restore its rows out of order.
 func (a *App) fileList(cx *core.Scope) core.Node {
-	sum := core.NewMemo(cx, func() uint64 {
+	sum := core.NewMemo(cx, func() string {
 		h := fnv.New64a()
 		for _, it := range a.items.Get() {
 			_, _ = h.Write([]byte(itemKey(it)))
 			_, _ = h.Write([]byte{0})
 		}
-		return h.Sum64()
+		epoch := 0
+		if a.listEpoch != nil {
+			epoch = a.listEpoch.Get()
+		}
+		return strconv.Itoa(epoch) + ":" + strconv.FormatUint(h.Sum64(), 16)
 	})
 	return core.View{Style: fillStyle, Children: []core.Node{core.Each(
-		func() []uint64 { return []uint64{sum.Get()} },
-		func(v uint64) uint64 { return v },
-		func(cx *core.Scope, _ func() uint64, _ func() int) core.Node { return a.rows(cx) })}}
+		func() []string { return []string{sum.Get()} },
+		func(v string) string { return v },
+		func(cx *core.Scope, _ func() string, _ func() int) core.Node { return a.rows(cx) })}}
 }
 
 // rows is the list of rows itself.
@@ -464,7 +497,7 @@ func checkMark(cx *core.Scope, on func() bool) core.Node {
 	th := theme.Of(cx)
 	return core.View{
 		Style: core.Style{Width: core.Pt(22), Height: core.Pt(22), CornerRadius: 11, BorderWidth: 2, AlignItems: core.AlignCenter,
-			JustifyContent: core.JustifyCenter, FlexShrink: 0},
+			JustifyContent: core.JustifyCenter, FlexShrink: core.NoShrink},
 		StyleFunc: func() core.Style {
 			if on() {
 				return core.Style{Background: th.Accent(), BorderColor: th.Accent()}
@@ -482,7 +515,7 @@ func itemTile(cx *core.Scope, it browse.Item, size core.Points) core.Node {
 	if it.Thumb == "" || (it.Kind != openlist.KindImage && it.Kind != openlist.KindVideo) {
 		return glyph
 	}
-	return core.View{Style: core.Style{Width: core.Pt(size), Height: core.Pt(size), CornerRadius: 10, Overflow: core.Hidden, FlexShrink: 0},
+	return core.View{Style: core.Style{Width: core.Pt(size), Height: core.Pt(size), CornerRadius: 10, Overflow: core.Hidden, FlexShrink: core.NoShrink},
 		Children: []core.Node{core.Image{Source: core.Src(it.Thumb), ResizeMode: core.Cover, Label: it.Name,
 			Style: core.Style{Width: core.Pct(100), Height: core.Pct(100)}}}}
 }

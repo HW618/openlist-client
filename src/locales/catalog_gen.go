@@ -5,7 +5,10 @@ package locales
 import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/i18n"
+	"maps"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Source is the language the messages are written in.
@@ -25,24 +28,37 @@ func init() {
 type Messages struct {
 	lang, hc string
 	mark     bool
+	overlay  *i18n.Overlay
 }
 
 // In returns the messages in the catalog's language that suits locale
 // best, as zh-Hant suits zh-TW, else in the source language.
 func In(locale string) Messages { return Messages{lang: Catalog.Match(locale)} }
 
-// For returns the messages in the language the app shows under cx
-// (i18n.Language), their times as the user reads them; a binding that
-// says them follows both as they change.
-func For(cx *core.Scope) Messages {
-	msgs := In(i18n.Language(cx))
-	msgs.hc = cx.Env().LocaleSettings().HourCycle
+// In returns the messages in the catalog's language that suits locale
+// best, keeping msgs's surface overrides and hour cycle.
+func (msgs Messages) In(locale string) Messages {
+	msgs.lang = Catalog.MatchOverlay(msgs.overlay, locale)
 	return msgs
 }
 
+// For returns the messages in the language the app shows under cx
+// (i18n.Language), their times as the user reads them; a binding that
+// says them follows both as they change.
+//
+//go:noinline
+func For(cx *core.Scope) Messages {
+	overlay := Catalog.Overlay(cx)
+	return Messages{
+		lang:    Catalog.MatchFor(cx, i18n.Language(cx)),
+		hc:      cx.Env().LocaleSettings().HourCycle,
+		overlay: overlay,
+	}
+}
+
 // Parameters names the parameters of each message that has some, by
-// its method, for the TSX declarations of the messages
-// (tsx.RegisterMessages).
+// its method, for code that calls the messages by name, such as a
+// binding that declares them to another language.
 var Parameters = map[string][]string{
 	"ItemsCount":                  {"count"},
 	"DriverLabel":                 {"name"},
@@ -101,6 +117,8 @@ var Parameters = map[string][]string{
 	"ToastSiteAuthOk":             {"name", "user", "latency"},
 	"ToastSiteGuest":              {"name", "latency"},
 	"ToastSiteNeedLogin":          {"name"},
+	"ToastReloginDone":            {"name"},
+	"ToastReloginFailed":          {"name"},
 	"ToastSiteDisabled":           {"name", "user"},
 	"ToastSiteFailReason":         {"name", "reason"},
 	"SiteStatusLine":              {"url", "status"},
@@ -173,6 +191,8 @@ type Translation struct {
 	ToastSiteAuthOk             func(name string, user string, latency string) string
 	ToastSiteGuest              func(name string, latency string) string
 	ToastSiteNeedLogin          func(name string) string
+	ToastReloginDone            func(name string) string
+	ToastReloginFailed          func(name string) string
 	ToastSiteDisabled           func(name string, user string) string
 	ToastSiteFailReason         func(name string, reason string) string
 	SiteStatusLine              func(url string, status string) string
@@ -182,7 +202,9 @@ type Translation struct {
 	QuitConfirmBody             func(count int) string
 }
 
-var supplied = map[string]Translation{}
+var supplyMu sync.Mutex
+
+var supplied atomic.Pointer[map[string]Translation]
 
 // The indexes of the messages without arguments in the tables.
 const (
@@ -207,6 +229,7 @@ const (
 	textSortSize
 	textSortDate
 	textSortToggleLabel
+	textSortDirLabel
 	textViewToggleLabel
 	textViewGridShort
 	textViewListShort
@@ -217,6 +240,7 @@ const (
 	textSearching
 	textLoading
 	textLoadFailed
+	textUnreachable
 	textRetry
 	textNeedLoginDesc
 	textSignInAction
@@ -270,6 +294,13 @@ const (
 	textAddNewSite
 	textAddSiteTitle
 	textSignInTitle
+	textSignInExpiredTitle
+	textSignInUserLabel
+	textSignInPassLabel
+	textSignInExpiredHint
+	textLoginModeLabel
+	textLoginModeAccount
+	textLoginModeToken
 	textSiteNameLabel
 	textSiteNamePlaceholder
 	textSiteNameError
@@ -278,9 +309,14 @@ const (
 	textSiteUrlError
 	textSiteTokenLabel
 	textSiteTokenPlaceholder
+	textSiteTokenNote
 	textSiteUserLabel
 	textSiteUserPlaceholder
 	textSitePassLabel
+	textSiteAccountRequired
+	textSiteTokenRequired
+	textSiteAccountNote
+	textSiteAccountNoteWeb
 	textSaveAndConnect
 	textCancel
 	textSiteCurrentTag
@@ -407,6 +443,7 @@ const (
 	textPreviewSpeedLabel
 	textPreviewVideo
 	textPreviewAudio
+	textPreviewAudioHint
 	textPreviewSeekLabel
 	textOfflineTasksTitle
 	textOfflineStateWaiting
@@ -455,6 +492,14 @@ const (
 	textSiteRoleGuest
 	textSiteAuthGuest
 	textSiteNeedLogin
+	textSiteRelogin
+	textSiteReloginFailed
+	textSignInAgainAction
+	textFilesReloginTitle
+	textFilesReloginDesc
+	textFilesReloginButton
+	textFilesReloginFailedTitle
+	textFilesReloginFailedDesc
 	textSiteUnreachable
 	textTransferBannerProgressHeading
 	textTransferBannerSummaryHeading
@@ -499,6 +544,7 @@ var keyOfText = [numTexts]string{
 	"sortSize",
 	"sortDate",
 	"sortToggleLabel",
+	"sortDirLabel",
 	"viewToggleLabel",
 	"viewGridShort",
 	"viewListShort",
@@ -509,6 +555,7 @@ var keyOfText = [numTexts]string{
 	"searching",
 	"loading",
 	"loadFailed",
+	"unreachable",
 	"retry",
 	"needLoginDesc",
 	"signInAction",
@@ -562,6 +609,13 @@ var keyOfText = [numTexts]string{
 	"addNewSite",
 	"addSiteTitle",
 	"signInTitle",
+	"signInExpiredTitle",
+	"signInUserLabel",
+	"signInPassLabel",
+	"signInExpiredHint",
+	"loginModeLabel",
+	"loginModeAccount",
+	"loginModeToken",
 	"siteNameLabel",
 	"siteNamePlaceholder",
 	"siteNameError",
@@ -570,9 +624,14 @@ var keyOfText = [numTexts]string{
 	"siteUrlError",
 	"siteTokenLabel",
 	"siteTokenPlaceholder",
+	"siteTokenNote",
 	"siteUserLabel",
 	"siteUserPlaceholder",
 	"sitePassLabel",
+	"siteAccountRequired",
+	"siteTokenRequired",
+	"siteAccountNote",
+	"siteAccountNoteWeb",
 	"saveAndConnect",
 	"cancel",
 	"siteCurrentTag",
@@ -699,6 +758,7 @@ var keyOfText = [numTexts]string{
 	"previewSpeedLabel",
 	"previewVideo",
 	"previewAudio",
+	"previewAudioHint",
 	"previewSeekLabel",
 	"offlineTasksTitle",
 	"offlineStateWaiting",
@@ -747,6 +807,14 @@ var keyOfText = [numTexts]string{
 	"siteRoleGuest",
 	"siteAuthGuest",
 	"siteNeedLogin",
+	"siteRelogin",
+	"siteReloginFailed",
+	"signInAgainAction",
+	"filesReloginTitle",
+	"filesReloginDesc",
+	"filesReloginButton",
+	"filesReloginFailedTitle",
+	"filesReloginFailedDesc",
 	"siteUnreachable",
 	"transferBannerProgressHeading",
 	"transferBannerSummaryHeading",
@@ -766,1159 +834,631 @@ var keyOfText = [numTexts]string{
 	"quitConfirmAction",
 }
 
-// textsEn are the messages without arguments in en.
-var textsEn = i18n.NewTexts(""+
-	"OpenList"+
-	"Files"+
-	"Transfers"+
-	"Settings"+
-	"Main navigation"+
-	"Switch OpenList site"+
-	"+ Add site"+
-	"New or upload"+
-	"Refresh this folder"+
-	"No site"+
-	"Search file names or storage folders..."+
-	"Search files"+
-	"Clear search"+
-	"Search scope"+
-	"This folder"+
-	"Everywhere"+
-	"Back to parent folder"+
-	"Name"+
-	"Size"+
-	"Date"+
-	"Change the sort order"+
-	"Switch between list and grid"+
-	"Grid"+
-	"List"+
-	"Folder path"+
-	"Root"+
-	"Multiple storages"+
-	"Folder"+
-	"Searching..."+
-	"Loading..."+
-	"Could not load this folder"+
-	"Retry"+
-	"This site asks you to sign in to see this folder."+
-	"Sign in"+
-	"Sign out"+
-	"This folder is empty"+
-	"Tap \"+\" to upload files, create a folder or start an offline download"+
-	"No matching files"+
-	"Try other keywords or search everywhere"+
-	"Connect your first OpenList server"+
-	"Add the address of your OpenList server to browse and manage its files from this device."+
-	"Add site"+
-	"Select all"+
-	"Deselect all"+
-	"Done"+
-	"Batch actions"+
-	"Download"+
-	"Copy links"+
-	"Move"+
-	"Delete"+
-	"Open quick actions"+
-	"Close quick actions"+
-	"Toggle checkboxes"+
-	"Offline download"+
-	"New file"+
-	"New folder"+
-	"Upload files"+
-	"Refresh folder"+
-	"Folder refreshed"+
-	"Selection mode on"+
-	"Folders can't be downloaded directly yet"+
-	"Storage roots can't be moved"+
-	"Storage roots can't be deleted"+
-	"(Storage roots were skipped)"+
-	"Renamed"+
-	"Site removed"+
-	"Local cache cleared"+
-	"No finished tasks"+
-	"Finished tasks cleared"+
-	"Finished offline tasks cleared"+
-	"Signed in"+
-	"Add a site first"+
-	"No files were chosen"+
-	"Open folder"+
-	"Preview"+
-	"Download to this device"+
-	"Copy direct link"+
-	"Rename"+
-	"Delete"+
-	"Close panel"+
-	"Switch OpenList site"+
-	"+ Add new site"+
-	"Add OpenList site"+
-	"Sign in to this site"+
-	"Site name *"+
-	"For example: Studio server"+
-	"Enter a site name"+
-	"Server address *"+
-	"https://pan.example.com"+
-	"Enter a valid address starting with http:// or https://"+
-	"Access token (optional)"+
-	"ol_live_..."+
-	"Username (optional)"+
-	"Used to sign in and get a token"+
-	"Password"+
-	"Save and connect"+
-	"Cancel"+
-	"Current"+
-	"New or upload"+
-	"Create folder"+
-	"Folder name *"+
-	"For example: Archive"+
-	"Enter a folder name"+
-	"Create"+
-	"Create file"+
-	"File name *"+
-	"For example: notes.md or config.txt"+
-	"Enter a file name"+
-	"Initial content (optional)"+
-	"Type text or Markdown..."+
-	"Create file"+
-	"Upload files"+
-	"Choose files on this device to add them to the upload queue of this folder."+
-	"Choose from this device"+
-	"Add offline download task"+
-	"Download links (HTTP / Magnet / ED2K), one per line *"+
-	"https://example.com/archive.tar.gz or magnet:?xt=urn:btih:..."+
-	"Enter a valid download link"+
-	"Downloader"+
-	"The server offers no offline downloader"+
-	"Save folder"+
-	"Change"+
-	"Recently used folders"+
-	"Add task"+
-	"Choose offline download folder"+
-	"Set Files page folder"+
-	"Set offline download folder"+
-	"Back to parent folder"+
-	"No subfolders here"+
-	"Open a storage or folder first"+
-	"Select this folder"+
-	"Back"+
-	"Move here"+
-	"Already in this folder"+
-	"Current"+
-	"Confirm delete"+
-	"Confirm batch delete"+
-	"Delete"+
-	"Rename"+
-	"New name *"+
-	"Enter a name"+
-	"Save"+
-	"Download folder on this device"+
-	"Folder *"+
-	"Enter a valid folder path"+
-	"Choose with the system dialog"+
-	"Save"+
-	"Transfers"+
-	"Clear finished"+
-	"Filter transfers"+
-	"All"+
-	"Active"+
-	"Done"+
-	"Failed"+
-	"No transfers yet"+
-	"Download or upload files from the file list to add them to the queue"+
-	"Upload"+
-	"Download"+
-	"Upload failed"+
-	"Download failed"+
-	"Done"+
-	"Paused"+
-	"Failed"+
-	"Waiting"+
-	"Pause"+
-	"Resume"+
-	"Cancel"+
-	"Remove record"+
-	"Remove"+
-	"Sites and settings"+
-	"Saved OpenList sites"+
-	"Appearance and browsing"+
-	"Notifications"+
-	"Folders and downloads"+
-	"Storage and about"+
-	"Enable notifications"+
-	"Live progress in mobile notifications while transferring, and alerts when tasks succeed or fail; many alerts collapse into one"+
-	"Too many alerts collapsed. Tap to open Transfers"+
-	"Tap to open Transfers"+
-	"timed out"+
-	"checking"+
-	"Test"+
-	"Switch"+
-	"Delete"+
-	"Hide site list"+
-	"Dark mode"+
-	"Easier on the eyes at night and on OLED screens"+
-	"Default file view"+
-	"How a folder is laid out when you open it"+
-	"List view"+
-	"Grid view"+
-	"Default sort order"+
-	"Folders always come first"+
-	"By name"+
-	"By size"+
-	"By date"+
-	"Files page folder"+
-	"Where the app opens, and where it goes when you switch site"+
-	"Offline download folder"+
-	"Where offline downloads started from the root are saved"+
-	"Download folder on this device"+
-	"Defaults to the system Downloads folder; tap Change to pick another"+
-	"Thumbnail and folder cache"+
-	"Cache is empty"+
-	"Clear cache"+
-	"OpenList client"+
-	"File preview"+
-	"Back to the file list"+
-	"Download this file"+
-	"Copy direct link"+
-	"Download to this device"+
-	"File size"+
-	"Modified"+
-	"This format can't be previewed online. Download it to open it."+
-	"Could not load this file"+
-	"This file is too large to preview as text"+
-	"Play"+
-	"Pause"+
-	"Playback speed"+
-	"Video preview"+
-	"Audio preview"+
-	"Playback position"+
-	"Offline downloads"+
-	"Waiting"+
-	"Downloading"+
-	"Completed"+
-	"Canceling"+
-	"Canceled"+
-	"Failed"+
-	"Waiting to retry"+
-	"Saving to storage"+
-	"Sign in with an admin account to see offline download progress."+
-	"Refresh offline tasks"+
-	"Clear finished"+
-	"Ask for each download"+
-	"Choose where to save in the system's save dialog"+
-	"This app may not write in this folder, so downloads use the system's save dialog. Allow \"All files access\" in System settings › Apps › OpenList › Permissions, then try again."+
-	"This folder can't be written to. Choose another."+
-	"Save cancelled"+
-	"Permissions needed"+
-	"The app can't do everything it needs yet."+
-	"Can't save to the download folder"+
-	"Can't connect to the network"+
-	"This account is not allowed"+
-	"Can't keep your sign-in safely"+
-	"This system has no Secret Service to keep it in. Install and start GNOME Keyring or KWallet (for example sudo apt install gnome-keyring), sign in to your desktop and choose Check again. Until then your sign-in is kept only until the app closes, and is never written to disk."+
-	"Allow notifications"+
-	"OpenList can notify you when uploads, downloads or offline tasks finish or fail. Allow notifications so you do not have to keep watching the Transfers tab. iOS and Android usually ask only once; if you refuse, turn them on later in System Settings."+
-	"Allow notifications"+
-	"The browser blocked saving files"+
-	"Open System Settings"+
-	"Choose another folder"+
-	"Allow access to the folder"+
-	"Use the browser's download"+
-	"Sign in again"+
-	"Later"+
-	"Check again"+
-	"Couldn't open System Settings from here. Open it yourself and allow this app."+
-	"Access to the folder is allowed"+
-	"Downloads now use the browser's own download"+
-	"All permissions are in place"+
-	"Notifications are ready"+
-	"This browser can't choose a folder to save in. Try Chrome or Edge."+
-	"Not set · downloads use the browser's own download"+
-	"Admin"+
-	"User"+
-	"Guest"+
-	"Browsing as a guest"+
-	"Not signed in"+
-	"Can't connect"+
-	"OpenList Client · Transfer progress"+
-	"OpenList Client · Transfer summary"+
-	"Dismiss transfer summary"+
-	"Background running"+
-	"Minimize to tray when closing window"+
-	"Keep transfers running in the system tray after closing the main window; click the tray icon to reopen"+
-	"Closing the window will minimize to the system tray"+
-	"Closing the window will quit (confirming if transfers are active)"+
-	"OpenList · No active transfers"+
-	"No active transfers"+
-	"Show window"+
-	"Open transfers"+
-	"Quit OpenList"+
-	"Transfers still in progress"+
-	"Keep transferring"+
-	"Quit app",
-	[]uint16{
-		8,
-		5,
-		9,
-		8,
-		15,
-		20,
-		10,
-		13,
-		19,
-		7,
-		39,
-		12,
-		12,
-		12,
-		11,
-		10,
-		21,
-		4,
-		4,
-		4,
-		21,
-		28,
-		4,
-		4,
-		11,
-		4,
-		17,
-		6,
-		12,
-		10,
-		26,
-		5,
-		49,
-		7,
-		8,
-		20,
-		69,
-		17,
-		39,
-		34,
-		88,
-		8,
-		10,
-		12,
-		4,
-		13,
-		8,
-		10,
-		4,
-		6,
-		18,
-		19,
-		17,
-		16,
-		8,
-		10,
-		12,
-		14,
-		16,
-		17,
-		40,
-		28,
-		30,
-		28,
-		7,
-		12,
-		19,
-		17,
-		22,
-		30,
-		9,
-		16,
-		20,
-		11,
-		7,
-		23,
-		16,
-		6,
-		6,
-		11,
-		20,
-		14,
-		17,
-		20,
-		11,
-		26,
-		17,
-		16,
-		23,
-		55,
-		23,
-		11,
-		19,
-		31,
-		8,
-		16,
-		6,
-		7,
-		13,
-		13,
-		13,
-		20,
-		19,
-		6,
-		11,
-		11,
-		35,
-		17,
-		26,
-		24,
-		11,
-		12,
-		75,
-		23,
-		25,
-		53,
-		61,
-		27,
-		10,
-		39,
-		11,
-		6,
-		21,
-		8,
-		30,
-		21,
-		27,
-		21,
-		18,
-		30,
-		18,
-		4,
-		9,
-		22,
-		7,
-		14,
-		20,
-		6,
-		6,
-		10,
-		12,
-		4,
-		30,
-		8,
-		25,
-		29,
-		4,
-		9,
-		14,
-		16,
-		3,
-		6,
-		4,
-		6,
-		16,
-		68,
-		6,
-		8,
-		13,
-		15,
-		4,
-		6,
-		6,
-		7,
-		5,
-		6,
-		6,
-		13,
-		6,
-		18,
-		20,
-		23,
-		13,
-		21,
-		17,
-		20,
-		126,
-		48,
-		21,
-		9,
-		8,
-		4,
-		6,
-		6,
-		14,
-		9,
-		47,
-		17,
-		41,
-		9,
-		9,
-		18,
-		25,
-		7,
-		7,
-		7,
-		17,
-		59,
-		23,
-		55,
-		30,
-		67,
-		26,
-		14,
-		11,
-		15,
-		12,
-		21,
-		18,
-		16,
-		23,
-		9,
-		8,
-		62,
-		24,
-		41,
-		4,
-		5,
-		14,
-		13,
-		13,
-		17,
-		17,
-		7,
-		11,
-		9,
-		9,
-		8,
-		6,
-		16,
-		17,
-		63,
-		21,
-		14,
-		21,
-		48,
-		180,
-		48,
-		14,
-		18,
-		41,
-		33,
-		28,
-		27,
-		30,
-		274,
-		19,
-		248,
-		19,
-		32,
-		20,
-		21,
-		26,
-		26,
-		13,
-		5,
-		11,
-		77,
-		31,
-		44,
-		28,
-		23,
-		66,
-		51,
-		5,
-		4,
-		5,
-		19,
-		13,
-		13,
-		36,
-		35,
-		24,
-		18,
-		36,
-		102,
-		51,
-		65,
-		31,
-		19,
-		11,
-		14,
-		13,
-		27,
-		17,
-		8,
-	})
+// textsEn are the messages without arguments in en, one a line.
+var textsEn = i18n.NewTextLines(`
+OpenList
+Files
+Transfers
+Settings
+Main navigation
+Switch OpenList site
++ Add site
+New or upload
+Refresh this folder
+No site
+Search file names or storage folders...
+Search files
+Clear search
+Search scope
+This folder
+Everywhere
+Back to parent folder
+Name
+Size
+Date
+Change the sort order
+Reverse the sort order
+Switch between list and grid
+Grid
+List
+Folder path
+Root
+Multiple storages
+Folder
+Searching...
+Loading...
+Could not load this folder
+Could not reach the server
+Retry
+This site asks you to sign in to see this folder.
+Sign in
+Sign out
+This folder is empty
+Tap "+" to upload files, create a folder or start an offline download
+No matching files
+Try other keywords or search everywhere
+Connect your first OpenList server
+Add the address of your OpenList server to browse and manage its files from this device.
+Add site
+Select all
+Deselect all
+Done
+Batch actions
+Download
+Copy links
+Move
+Delete
+Open quick actions
+Close quick actions
+Toggle checkboxes
+Offline download
+New file
+New folder
+Upload files
+Refresh folder
+Folder refreshed
+Selection mode on
+Folders can't be downloaded directly yet
+Storage roots can't be moved
+Storage roots can't be deleted
+(Storage roots were skipped)
+Renamed
+Site removed
+Local cache cleared
+No finished tasks
+Finished tasks cleared
+Finished offline tasks cleared
+Signed in
+Add a site first
+No files were chosen
+Open folder
+Preview
+Download to this device
+Copy direct link
+Rename
+Delete
+Close panel
+Switch OpenList site
++ Add new site
+Add OpenList site
+Sign in to this site
+Sign in to this site again
+Username
+Password
+The sign-in expired, and the saved login could not renew it. Enter your password to continue.
+Sign-in method
+Username & password (default)
+Access token
+Site name *
+For example: Studio server
+Enter a site name
+Server address *
+https://pan.example.com
+Enter a valid address starting with http:// or https://
+Access token *
+ol_live_...
+A token that expires has to be replaced here by hand; the app cannot sign in again with it.
+Username *
+OpenList account
+Password *
+Enter the username and password
+Enter the access token
+The login is kept in the system's secure store, or until the app closes where there is none. When it expires the app signs in again, so you need not type the password; Sign out deletes it.
+The web app keeps the login for this session only; reloading the page signs you out.
+Save and connect
+Cancel
+Current
+New or upload
+Create folder
+Folder name *
+For example: Archive
+Enter a folder name without / or \
+Create
+Create file
+File name *
+For example: notes.md or config.txt
+Enter a file name without / or \
+Initial content (optional)
+Type text or Markdown...
+Create file
+Upload files
+Choose files on this device to add them to the upload queue of this folder.
+Choose from this device
+Add offline download task
+Download links (HTTP / Magnet / ED2K), one per line *
+https://example.com/archive.tar.gz or magnet:?xt=urn:btih:...
+Enter a valid download link
+Downloader
+The server offers no offline downloader
+Save folder
+Change
+Recently used folders
+Add task
+Choose offline download folder
+Set Files page folder
+Set offline download folder
+Back to parent folder
+No subfolders here
+Open a storage or folder first
+Select this folder
+Back
+Move here
+Already in this folder
+Current
+Confirm delete
+Confirm batch delete
+Delete
+Rename
+New name *
+Enter a name without / or \
+Save
+Download folder on this device
+Folder *
+Enter a valid folder path
+Choose with the system dialog
+Save
+Transfers
+Clear finished
+Filter transfers
+All
+Active
+Done
+Failed
+No transfers yet
+Download or upload files from the file list to add them to the queue
+Upload
+Download
+Upload failed
+Download failed
+Done
+Paused
+Failed
+Waiting
+Pause
+Resume
+Cancel
+Remove record
+Remove
+Sites and settings
+Saved OpenList sites
+Appearance and browsing
+Notifications
+Folders and downloads
+Storage and about
+Enable notifications
+Live progress in mobile notifications while transferring, and alerts when tasks succeed or fail; many alerts collapse into one
+Too many alerts collapsed. Tap to open Transfers
+Tap to open Transfers
+timed out
+checking
+Test
+Switch
+Delete
+Hide site list
+Dark mode
+Easier on the eyes at night and on OLED screens
+Default file view
+How a folder is laid out when you open it
+List view
+Grid view
+Default sort order
+Folders always come first
+By name
+By size
+By date
+Files page folder
+Where the app opens, and where it goes when you switch site
+Offline download folder
+Where offline downloads started from the root are saved
+Download folder on this device
+Defaults to the system Downloads folder; tap Change to pick another
+Thumbnail and folder cache
+Cache is empty
+Clear cache
+OpenList client
+File preview
+Back to the file list
+Download this file
+Copy direct link
+Download to this device
+File size
+Modified
+This format can't be previewed online. Download it to open it.
+Could not load this file
+This file is too large to preview as text
+Play
+Pause
+Playback speed
+Video preview
+Audio preview
+Tap the bar for playback controls
+Playback position
+Offline downloads
+Waiting
+Downloading
+Completed
+Canceling
+Canceled
+Failed
+Waiting to retry
+Saving to storage
+Sign in with an admin account to see offline download progress.
+Refresh offline tasks
+Clear finished
+Ask for each download
+Choose where to save in the system's save dialog
+This app may not write in this folder, so downloads use the system's save dialog. Allow "All files access" in System settings › Apps › OpenList › Permissions, then try again.
+This folder can't be written to. Choose another.
+Save cancelled
+Permissions needed
+The app can't do everything it needs yet.
+Can't save to the download folder
+Can't connect to the network
+This account is not allowed
+Can't keep your sign-in safely
+This system has no Secret Service to keep it in. Install and start GNOME Keyring or KWallet (for example sudo apt install gnome-keyring), sign in to your desktop and choose Check again. Until then your sign-in is kept only until the app closes, and is never written to disk.
+Allow notifications
+OpenList can notify you when uploads, downloads or offline tasks finish or fail. Allow notifications so you do not have to keep watching the Transfers tab. iOS and Android usually ask only once; if you refuse, turn them on later in System Settings.
+Allow notifications
+The browser blocked saving files
+Open System Settings
+Choose another folder
+Allow access to the folder
+Use the browser's download
+Sign in again
+Later
+Check again
+Couldn't open System Settings from here. Open it yourself and allow this app.
+Access to the folder is allowed
+Downloads now use the browser's own download
+All permissions are in place
+Notifications are ready
+This browser can't choose a folder to save in. Try Chrome or Edge.
+Not set · downloads use the browser's own download
+Admin
+User
+Guest
+Browsing as a guest
+Not signed in
+The sign-in expired; signing in again…
+Automatic sign-in failed; enter the password again
+Sign in again
+The sign-in expired; signing in again…
+The app is using the login saved on this device to reconnect. One moment.
+Signing in again
+Automatic sign-in failed
+The saved login no longer works, perhaps because the password changed. Enter the password to sign in again.
+Can't connect
+OpenList Client · Transfer progress
+OpenList Client · Transfer summary
+Dismiss transfer summary
+Background running
+Minimize to tray when closing window
+Keep transfers running in the system tray after closing the main window; click the tray icon to reopen
+Closing the window will minimize to the system tray
+Closing the window will quit (confirming if transfers are active)
+OpenList · No active transfers
+No active transfers
+Show window
+Open transfers
+Quit OpenList
+Transfers still in progress
+Keep transferring
+Quit app
+`)
 
-// textsZhHans are the messages without arguments in zh-Hans.
-var textsZhHans = i18n.NewTexts(""+
-	"OpenList"+
-	"文件"+
-	"传输"+
-	"设置"+
-	"主导航"+
-	"切换 OpenList 站点"+
-	"+ 添加站点"+
-	"新建或上传"+
-	"刷新当前目录"+
-	"未添加站点"+
-	"搜索文件名或存储目录..."+
-	"搜索文件"+
-	"清空搜索"+
-	"搜索范围"+
-	"当前目录"+
-	"全局"+
-	"返回上一级文件夹"+
-	"名称"+
-	"大小"+
-	"时间"+
-	"切换排序方式"+
-	"切换列表或网格视图"+
-	"网格"+
-	"列表"+
-	"目录路径"+
-	"根目录"+
-	"多网盘聚合"+
-	"文件夹"+
-	"搜索中..."+
-	"加载中..."+
-	"无法加载此目录"+
-	"重试"+
-	"此站点需要登录后才能查看该目录。"+
-	"登录"+
-	"登出"+
-	"此目录为空"+
-	"点击右下角“+”可上传文件、新建文件夹或离线下载"+
-	"未找到匹配文件"+
-	"尝试更换关键字或切换为全局搜索"+
-	"连接你的第一个 OpenList 服务器"+
-	"添加 OpenList 服务器地址，即可在这台设备上浏览和管理文件。"+
-	"添加站点"+
-	"全选"+
-	"取消全选"+
-	"完成"+
-	"批量文件操作"+
-	"下载"+
-	"复制直链"+
-	"移动"+
-	"删除"+
-	"展开快捷操作菜单"+
-	"收起快捷操作菜单"+
-	"开关复选框"+
-	"离线下载"+
-	"创建文件"+
-	"创建文件夹"+
-	"上传文件"+
-	"刷新目录"+
-	"目录已刷新"+
-	"已进入多选模式"+
-	"所选项目均为文件夹，暂不支持直接下载"+
-	"挂载点根目录不支持移动"+
-	"挂载点根目录不支持删除"+
-	"（已自动跳过挂载点根目录）"+
-	"重命名成功"+
-	"站点已移除"+
-	"本地缓存已清理"+
-	"没有已完成的任务"+
-	"已清空完成记录"+
-	"已清空已完成的离线任务"+
-	"登录成功"+
-	"请先添加站点"+
-	"没有选择文件"+
-	"打开目录"+
-	"在线预览"+
-	"下载到本地"+
-	"复制直链地址"+
-	"重命名"+
-	"删除"+
-	"关闭面板"+
-	"切换 OpenList 实例"+
-	"+ 添加新站点"+
-	"添加 OpenList 站点"+
-	"登录此站点"+
-	"站点名称 *"+
-	"例如：工作室服务器"+
-	"请输入站点名称"+
-	"服务器地址 *"+
-	"https://pan.example.com"+
-	"请输入以 http:// 或 https:// 开头的有效地址"+
-	"访问令牌 (Token，可选)"+
-	"ol_live_..."+
-	"用户名（可选）"+
-	"用于登录并获取 Token"+
-	"密码"+
-	"保存并连接"+
-	"取消"+
-	"当前"+
-	"新建或上传"+
-	"创建文件夹"+
-	"文件夹名称 *"+
-	"例如：项目归档"+
-	"文件夹名称不能为空"+
-	"创建"+
-	"创建文件"+
-	"文件名称 *"+
-	"例如：notes.md 或 config.txt"+
-	"文件名称不能为空"+
-	"初始内容（可选）"+
-	"输入文本或 Markdown 内容..."+
-	"创建文件"+
-	"上传文件"+
-	"选择本地文件加入当前目录的上传队列。"+
-	"从设备选择文件"+
-	"添加离线下载任务"+
-	"下载链接 (HTTP / Magnet / ED2K，每行一个) *"+
-	"https://example.com/archive.tar.gz 或 magnet:?xt=urn:btih:..."+
-	"请输入有效的下载链接"+
-	"离线下载器"+
-	"服务器没有提供离线下载器"+
-	"保存目录"+
-	"更改"+
-	"最近使用目录"+
-	"添加任务"+
-	"选择离线下载保存目录"+
-	"设置文件页默认目录"+
-	"设置离线下载默认文件夹"+
-	"返回上一级"+
-	"此目录下暂无子文件夹"+
-	"请先进入目标网盘或文件夹"+
-	"选择此目录"+
-	"返回"+
-	"移动到此处"+
-	"已在当前目录"+
-	"当前"+
-	"确认删除"+
-	"批量删除确认"+
-	"确认删除"+
-	"重命名"+
-	"新名称 *"+
-	"名称不能为空"+
-	"确认修改"+
-	"设置本机默认下载位置"+
-	"本机保存路径 *"+
-	"请输入有效的本地目录路径"+
-	"使用系统对话框选择"+
-	"保存设置"+
-	"传输管理"+
-	"清空已完成"+
-	"传输状态筛选"+
-	"全部"+
-	"进行中"+
-	"已完成"+
-	"失败"+
-	"暂无传输任务"+
-	"在文件列表中点击“下载”或“上传”即可加入队列"+
-	"上传"+
-	"下载"+
-	"上传失败"+
-	"下载失败"+
-	"已完成"+
-	"已暂停"+
-	"失败"+
-	"等待中"+
-	"暂停"+
-	"继续"+
-	"取消"+
-	"移除记录"+
-	"删除"+
-	"站点与设置"+
-	"已保存的 OpenList 实例"+
-	"外观与浏览偏好"+
-	"通知"+
-	"目录与下载路径"+
-	"存储与关于"+
-	"开启通知"+
-	"传输进行中在通知栏显示实时进度，完成或失败时发出提醒；条目太多时自动折叠汇总"+
-	"条目较多已折叠，点击查看传输记录"+
-	"点击查看传输记录"+
-	"超时"+
-	"检测中"+
-	"测试"+
-	"切换"+
-	"删除"+
-	"收起实例列表"+
-	"深色模式"+
-	"适配夜间浏览与 OLED 屏幕"+
-	"默认文件视图"+
-	"进入目录时的初始排版"+
-	"列表视图"+
-	"网格视图"+
-	"默认排序方式"+
-	"优先文件夹置顶排列"+
-	"按名称"+
-	"按大小"+
-	"按时间"+
-	"文件页默认目录"+
-	"打开应用或切换站点时默认进入的目录"+
-	"离线下载默认文件夹"+
-	"在根目录发起离线下载时的默认保存位置"+
-	"本机默认下载位置"+
-	"默认为系统下载文件夹，点击更改"+
-	"本地缩略图与目录缓存"+
-	"缓存已清空"+
-	"清理缓存"+
-	"OpenList 客户端"+
-	"文件预览"+
-	"返回文件列表"+
-	"下载此文件"+
-	"复制直链"+
-	"下载到本地"+
-	"文件大小"+
-	"修改时间"+
-	"此格式暂不支持在线预览，请下载后本地查看"+
-	"无法加载此文件"+
-	"文件过大，无法以文本预览"+
-	"播放"+
-	"暂停"+
-	"播放速度"+
-	"视频流媒体预览"+
-	"音频播放预览"+
-	"播放进度"+
-	"离线下载任务"+
-	"排队中"+
-	"下载中"+
-	"已完成"+
-	"取消中"+
-	"已取消"+
-	"失败"+
-	"等待重试"+
-	"转存到存储"+
-	"使用管理员账号登录后，才能查看离线下载进度。"+
-	"刷新离线任务"+
-	"清空已完成"+
-	"每次下载时询问"+
-	"用系统保存对话框选择保存位置"+
-	"没有权限写入此文件夹，下载时将改用系统保存对话框。请在系统设置 › 应用 › OpenList › 权限中允许“所有文件访问”后重试。"+
-	"无法写入所选文件夹，请换一个。"+
-	"已取消保存"+
-	"需要权限"+
-	"应用目前还缺少一些必需的权限。"+
-	"无法写入下载文件夹"+
-	"无法连接网络"+
-	"当前账号没有权限"+
-	"无法安全保存登录信息"+
-	"没有找到系统的密钥服务（Secret Service）。请安装并启动 GNOME Keyring 或 KWallet（例如 sudo apt install gnome-keyring），登录桌面后点“重新检查”。在此之前，登录信息只保存到本次运行结束，不会写入磁盘。"+
-	"允许通知"+
-	"上传、下载或离线任务完成或失败时，OpenList 可以发出系统通知，这样就不必一直盯着「传输」页。请允许通知；iOS 与安卓通常只会询问一次。若已拒绝，可稍后在系统设置中开启。"+
-	"允许通知"+
-	"浏览器阻止了保存文件"+
-	"打开系统设置"+
-	"选择其他文件夹"+
-	"重新授权该文件夹"+
-	"改用浏览器下载"+
-	"重新登录"+
-	"稍后"+
-	"重新检查"+
-	"无法从这里打开系统设置，请手动打开并允许本应用。"+
-	"已授权访问该文件夹"+
-	"已改用浏览器自带下载"+
-	"权限均已具备"+
-	"通知已就绪"+
-	"当前浏览器无法选择保存文件夹，请使用 Chrome 或 Edge。"+
-	"未设置 · 使用浏览器自带下载"+
-	"管理员"+
-	"普通用户"+
-	"访客"+
-	"以访客身份浏览"+
-	"未登录"+
-	"无法连接"+
-	"OpenList Client · 传输进度"+
-	"OpenList Client · 传输汇总"+
-	"关闭传输提示"+
-	"后台运行"+
-	"关闭窗口时最小化到托盘"+
-	"关闭主窗口后在系统托盘继续传输；点击托盘图标可重新打开"+
-	"关闭窗口将最小化到系统托盘"+
-	"关闭窗口将直接退出（有活跃传输时先确认）"+
-	"OpenList · 暂无进行中的传输"+
-	"暂无进行中的传输"+
-	"显示主窗口"+
-	"打开传输队列"+
-	"退出 OpenList"+
-	"仍有传输正在进行"+
-	"继续传输"+
-	"退出应用",
-	[]uint16{
-		8,
-		6,
-		6,
-		6,
-		9,
-		22,
-		14,
-		15,
-		18,
-		15,
-		33,
-		12,
-		12,
-		12,
-		12,
-		6,
-		24,
-		6,
-		6,
-		6,
-		18,
-		27,
-		6,
-		6,
-		12,
-		9,
-		15,
-		9,
-		12,
-		12,
-		21,
-		6,
-		48,
-		6,
-		6,
-		15,
-		70,
-		21,
-		45,
-		40,
-		82,
-		12,
-		6,
-		12,
-		6,
-		18,
-		6,
-		12,
-		6,
-		6,
-		24,
-		24,
-		15,
-		12,
-		12,
-		15,
-		12,
-		12,
-		15,
-		21,
-		54,
-		33,
-		33,
-		39,
-		15,
-		15,
-		21,
-		24,
-		21,
-		33,
-		12,
-		18,
-		18,
-		12,
-		12,
-		15,
-		18,
-		9,
-		6,
-		12,
-		22,
-		17,
-		22,
-		15,
-		14,
-		27,
-		21,
-		17,
-		23,
-		55,
-		29,
-		11,
-		21,
-		27,
-		6,
-		15,
-		6,
-		6,
-		15,
-		15,
-		17,
-		21,
-		27,
-		6,
-		12,
-		14,
-		32,
-		24,
-		24,
-		34,
-		12,
-		12,
-		54,
-		21,
-		24,
-		52,
-		62,
-		30,
-		15,
-		36,
-		12,
-		6,
-		18,
-		12,
-		30,
-		27,
-		33,
-		15,
-		30,
-		36,
-		15,
-		6,
-		15,
-		18,
-		6,
-		12,
-		18,
-		12,
-		9,
-		11,
-		18,
-		12,
-		30,
-		20,
-		36,
-		27,
-		12,
-		12,
-		15,
-		18,
-		6,
-		9,
-		9,
-		6,
-		18,
-		69,
-		6,
-		6,
-		12,
-		12,
-		9,
-		9,
-		6,
-		9,
-		6,
-		6,
-		6,
-		12,
-		6,
-		15,
-		28,
-		21,
-		6,
-		21,
-		15,
-		12,
-		114,
-		48,
-		24,
-		6,
-		9,
-		6,
-		6,
-		6,
-		18,
-		12,
-		33,
-		18,
-		30,
-		12,
-		12,
-		18,
-		27,
-		9,
-		9,
-		9,
-		21,
-		51,
-		27,
-		54,
-		24,
-		45,
-		30,
-		15,
-		12,
-		18,
-		12,
-		18,
-		15,
-		12,
-		15,
-		12,
-		12,
-		60,
-		21,
-		36,
-		6,
-		6,
-		12,
-		21,
-		18,
-		12,
-		18,
-		9,
-		9,
-		9,
-		9,
-		9,
-		6,
-		12,
-		15,
-		66,
-		18,
-		15,
-		21,
-		42,
-		173,
-		45,
-		15,
-		12,
-		45,
-		27,
-		18,
-		24,
-		30,
-		266,
-		12,
-		241,
-		12,
-		30,
-		18,
-		21,
-		24,
-		21,
-		12,
-		6,
-		12,
-		72,
-		27,
-		30,
-		18,
-		15,
-		73,
-		40,
-		9,
-		12,
-		6,
-		21,
-		9,
-		12,
-		31,
-		31,
-		18,
-		12,
-		33,
-		81,
-		39,
-		60,
-		36,
-		24,
-		15,
-		18,
-		15,
-		24,
-		12,
-		12,
-	})
+// textsZhHans are the messages without arguments in zh-Hans, one a line.
+var textsZhHans = i18n.NewTextLines(`
+OpenList
+文件
+传输
+设置
+主导航
+切换 OpenList 站点
++ 添加站点
+新建或上传
+刷新当前目录
+未添加站点
+搜索文件名或存储目录...
+搜索文件
+清空搜索
+搜索范围
+当前目录
+全局
+返回上一级文件夹
+名称
+大小
+时间
+切换排序方式
+切换升序或降序
+切换列表或网格视图
+网格
+列表
+目录路径
+根目录
+多网盘聚合
+文件夹
+搜索中...
+加载中...
+无法加载此目录
+连不上服务器
+重试
+此站点需要登录后才能查看该目录。
+登录
+登出
+此目录为空
+点击右下角“+”可上传文件、新建文件夹或离线下载
+未找到匹配文件
+尝试更换关键字或切换为全局搜索
+连接你的第一个 OpenList 服务器
+添加 OpenList 服务器地址，即可在这台设备上浏览和管理文件。
+添加站点
+全选
+取消全选
+完成
+批量文件操作
+下载
+复制直链
+移动
+删除
+展开快捷操作菜单
+收起快捷操作菜单
+开关复选框
+离线下载
+创建文件
+创建文件夹
+上传文件
+刷新目录
+目录已刷新
+已进入多选模式
+所选项目均为文件夹，暂不支持直接下载
+挂载点根目录不支持移动
+挂载点根目录不支持删除
+（已自动跳过挂载点根目录）
+重命名成功
+站点已移除
+本地缓存已清理
+没有已完成的任务
+已清空完成记录
+已清空已完成的离线任务
+登录成功
+请先添加站点
+没有选择文件
+打开目录
+在线预览
+下载到本地
+复制直链地址
+重命名
+删除
+关闭面板
+切换 OpenList 实例
++ 添加新站点
+添加 OpenList 站点
+登录此站点
+重新登录此站点
+用户名
+密码
+登录已过期，无法用保存的登录信息自动恢复。请输入密码重新登录。
+登录方式
+账号密码（默认）
+访问令牌
+站点名称 *
+例如：工作室服务器
+请输入站点名称
+服务器地址 *
+https://pan.example.com
+请输入以 http:// 或 https:// 开头的有效地址
+访问令牌 *
+ol_live_...
+令牌失效后需要重新获取并填写，不能自动重新登录。
+用户名 *
+OpenList 账号
+密码 *
+请输入用户名和密码
+请输入访问令牌
+登录信息保存在系统安全存储中（平台不支持时仅保留到本次运行）。登录过期后自动重新登录，不必再次输入密码；手动登出会删除保存的信息。
+网页版只在本次会话内保存登录信息；刷新页面后需要重新登录。
+保存并连接
+取消
+当前
+新建或上传
+创建文件夹
+文件夹名称 *
+例如：项目归档
+请输入不含 / 或 \ 的文件夹名称
+创建
+创建文件
+文件名称 *
+例如：notes.md 或 config.txt
+请输入不含 / 或 \ 的文件名称
+初始内容（可选）
+输入文本或 Markdown 内容...
+创建文件
+上传文件
+选择本地文件加入当前目录的上传队列。
+从设备选择文件
+添加离线下载任务
+下载链接 (HTTP / Magnet / ED2K，每行一个) *
+https://example.com/archive.tar.gz 或 magnet:?xt=urn:btih:...
+请输入有效的下载链接
+离线下载器
+服务器没有提供离线下载器
+保存目录
+更改
+最近使用目录
+添加任务
+选择离线下载保存目录
+设置文件页默认目录
+设置离线下载默认文件夹
+返回上一级
+此目录下暂无子文件夹
+请先进入目标网盘或文件夹
+选择此目录
+返回
+移动到此处
+已在当前目录
+当前
+确认删除
+批量删除确认
+确认删除
+重命名
+新名称 *
+请输入不含 / 或 \ 的名称
+确认修改
+设置本机默认下载位置
+本机保存路径 *
+请输入有效的本地目录路径
+使用系统对话框选择
+保存设置
+传输管理
+清空已完成
+传输状态筛选
+全部
+进行中
+已完成
+失败
+暂无传输任务
+在文件列表中点击“下载”或“上传”即可加入队列
+上传
+下载
+上传失败
+下载失败
+已完成
+已暂停
+失败
+等待中
+暂停
+继续
+取消
+移除记录
+删除
+站点与设置
+已保存的 OpenList 实例
+外观与浏览偏好
+通知
+目录与下载路径
+存储与关于
+开启通知
+传输进行中在通知栏显示实时进度，完成或失败时发出提醒；条目太多时自动折叠汇总
+条目较多已折叠，点击查看传输记录
+点击查看传输记录
+超时
+检测中
+测试
+切换
+删除
+收起实例列表
+深色模式
+适配夜间浏览与 OLED 屏幕
+默认文件视图
+进入目录时的初始排版
+列表视图
+网格视图
+默认排序方式
+优先文件夹置顶排列
+按名称
+按大小
+按时间
+文件页默认目录
+打开应用或切换站点时默认进入的目录
+离线下载默认文件夹
+在根目录发起离线下载时的默认保存位置
+本机默认下载位置
+默认为系统下载文件夹，点击更改
+本地缩略图与目录缓存
+缓存已清空
+清理缓存
+OpenList 客户端
+文件预览
+返回文件列表
+下载此文件
+复制直链
+下载到本地
+文件大小
+修改时间
+此格式暂不支持在线预览，请下载后本地查看
+无法加载此文件
+文件过大，无法以文本预览
+播放
+暂停
+播放速度
+视频流媒体预览
+音频播放预览
+点一下控制条即可播放
+播放进度
+离线下载任务
+排队中
+下载中
+已完成
+取消中
+已取消
+失败
+等待重试
+转存到存储
+使用管理员账号登录后，才能查看离线下载进度。
+刷新离线任务
+清空已完成
+每次下载时询问
+用系统保存对话框选择保存位置
+没有权限写入此文件夹，下载时将改用系统保存对话框。请在系统设置 › 应用 › OpenList › 权限中允许“所有文件访问”后重试。
+无法写入所选文件夹，请换一个。
+已取消保存
+需要权限
+应用目前还缺少一些必需的权限。
+无法写入下载文件夹
+无法连接网络
+当前账号没有权限
+无法安全保存登录信息
+没有找到系统的密钥服务（Secret Service）。请安装并启动 GNOME Keyring 或 KWallet（例如 sudo apt install gnome-keyring），登录桌面后点“重新检查”。在此之前，登录信息只保存到本次运行结束，不会写入磁盘。
+允许通知
+上传、下载或离线任务完成或失败时，OpenList 可以发出系统通知，这样就不必一直盯着「传输」页。请允许通知；iOS 与安卓通常只会询问一次。若已拒绝，可稍后在系统设置中开启。
+允许通知
+浏览器阻止了保存文件
+打开系统设置
+选择其他文件夹
+重新授权该文件夹
+改用浏览器下载
+重新登录
+稍后
+重新检查
+无法从这里打开系统设置，请手动打开并允许本应用。
+已授权访问该文件夹
+已改用浏览器自带下载
+权限均已具备
+通知已就绪
+当前浏览器无法选择保存文件夹，请使用 Chrome 或 Edge。
+未设置 · 使用浏览器自带下载
+管理员
+普通用户
+访客
+以访客身份浏览
+未登录
+登录已过期，正在自动重新登录…
+自动重新登录失败，请重新输入密码
+重新登录
+登录已过期，正在自动重新登录…
+正在使用本机保存的登录信息连接此站点，请稍候。
+正在重新登录
+自动重新登录失败
+保存的登录信息已无法使用（密码可能已更改）。请重新输入密码。
+无法连接
+OpenList Client · 传输进度
+OpenList Client · 传输汇总
+关闭传输提示
+后台运行
+关闭窗口时最小化到托盘
+关闭主窗口后在系统托盘继续传输；点击托盘图标可重新打开
+关闭窗口将最小化到系统托盘
+关闭窗口将直接退出（有活跃传输时先确认）
+OpenList · 暂无进行中的传输
+暂无进行中的传输
+显示主窗口
+打开传输队列
+退出 OpenList
+仍有传输正在进行
+继续传输
+退出应用
+`)
 
 // texts returns the messages without arguments in lang, nil for a
 // language the catalog lacks.
@@ -1934,19 +1474,40 @@ func texts(lang string) *i18n.Texts {
 
 // suppliedTexts are the messages without arguments other packages
 // supply, by language and index.
-var suppliedTexts = map[string]*[numTexts]string{}
+var suppliedTexts atomic.Pointer[map[string]*[numTexts]string]
 
 // text says the message without arguments at i in the language of msgs,
 // else of the languages it falls back to, else of the source.
+//
+//go:noinline
 func (msgs Messages) text(i int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, textsEn.At(i))
 	}
+	st := suppliedTexts.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if t := suppliedTexts[lang]; t != nil && t[i] != "" {
-			return t[i]
-		}
-		if lang == "" {
+		if lang != "" {
+			if msgs.overlay != nil {
+				if s, ok := msgs.overlay.Text(lang, keyOfText[i]); ok {
+					return s
+				}
+			}
+			if st != nil {
+				if t := (*st)[lang]; t != nil && t[i] != "" {
+					return t[i]
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if s, ok := msgs.overlay.Text(Source, keyOfText[i]); ok {
+					return s
+				}
+			}
+			if st != nil {
+				if t := (*st)[Source]; t != nil && t[i] != "" {
+					return t[i]
+				}
+			}
 			return textsEn.At(i)
 		}
 		if t := texts(lang); t != nil {
@@ -1957,23 +1518,117 @@ func (msgs Messages) text(i int) string {
 	}
 }
 
+// textFor says the message without arguments at i in the language the app
+// shows under cx.
+//
+//go:noinline
+func textFor(cx *core.Scope, i int) string {
+	overlay := Catalog.Overlay(cx)
+	return Messages{lang: Catalog.MatchFor(cx, i18n.Language(cx)), overlay: overlay}.text(i)
+}
+
+// Register the catalog's message schema for runtime partial merges.
+func init() {
+	Catalog.Define(keyOfText[:],
+		i18n.MessageSpec{Key: "itemsCount", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "driverLabel", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "moreActionsLabel", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "selectedCount", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "toastDownloadQueued", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "toastLinksCopied", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "toastMoved", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}, {Name: "folder", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastDeleted", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "toastFolderCreated", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastFileCreated", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastUploadQueued", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "toastOfflineAdded", Params: []i18n.Param{{Name: "dir", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSwitchedSite", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSiteConnected", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastLinkCopied", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSiteOk", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}, {Name: "latency", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSiteFail", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastFilesDir", Params: []i18n.Param{{Name: "dir", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastOfflineDir", Params: []i18n.Param{{Name: "dir", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastLocalDir", Params: []i18n.Param{{Name: "dir", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastRetrying", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSignedOut", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastError", Params: []i18n.Param{{Name: "message", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "signInFailed", Params: []i18n.Param{{Name: "message", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "dirChosen", Params: []i18n.Param{{Name: "path", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "moveTitle", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "moveTarget", Params: []i18n.Param{{Name: "path", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "deleteBody", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "deleteBatchBody", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "notifyProgressDownloadTitle", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "notifyProgressUploadTitle", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "notifyProgressMultiTitle", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "notifyProgressMultiBody", Params: []i18n.Param{{Name: "percent", Kind: i18n.ParamString}, {Name: "done", Kind: i18n.ParamString}, {Name: "total", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "notifyItemDownloadDone", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "notifyItemUploadDone", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "notifyItemTransferFailed", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "notifyItemOfflineDone", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "notifyItemOfflineFailed", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "notifySummaryDone", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "notifySummaryFailed", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "notifySummaryMixed", Params: []i18n.Param{{Name: "total", Kind: i18n.ParamInt}, {Name: "ok", Kind: i18n.ParamString}, {Name: "fail", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "siteLatency", Params: []i18n.Param{{Name: "latency", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "siteLatencyLine", Params: []i18n.Param{{Name: "url", Kind: i18n.ParamString}, {Name: "latency", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "expandSites", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "cacheUsed", Params: []i18n.Param{{Name: "size", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "aboutDesc", Params: []i18n.Param{{Name: "version", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "offlineLoadError", Params: []i18n.Param{{Name: "message", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "webTooLarge", Params: []i18n.Param{{Name: "size", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "accessFolderDesc", Params: []i18n.Param{{Name: "dir", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "accessNetworkDesc", Params: []i18n.Param{{Name: "host", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "accessServerDesc", Params: []i18n.Param{{Name: "detail", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "accessBrowserDesc", Params: []i18n.Param{{Name: "detail", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "siteAuthOk", Params: []i18n.Param{{Name: "user", Kind: i18n.ParamString}, {Name: "role", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "siteAccountDisabled", Params: []i18n.Param{{Name: "user", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSiteAuthOk", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}, {Name: "user", Kind: i18n.ParamString}, {Name: "latency", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSiteGuest", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}, {Name: "latency", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSiteNeedLogin", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastReloginDone", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastReloginFailed", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSiteDisabled", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}, {Name: "user", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "toastSiteFailReason", Params: []i18n.Param{{Name: "name", Kind: i18n.ParamString}, {Name: "reason", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "siteStatusLine", Params: []i18n.Param{{Name: "url", Kind: i18n.ParamString}, {Name: "status", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "transferBannerSummaryBody", Params: []i18n.Param{{Name: "downloaded", Kind: i18n.ParamString}, {Name: "uploaded", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "trayTooltipActive", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}, {Name: "percent", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "trayMenuActive", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}, {Name: "percent", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "quitConfirmBody", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
+	)
+}
+
 // Supply adds the messages t has in lang to the catalog, over its own.
 // nsgo writes the calls, in the package that supplies them, which runs
 // them as it initializes.
 func Supply(lang string, t Translation) {
+	supplyMu.Lock()
+	defer supplyMu.Unlock()
 	if len(t.Texts) > 0 {
-		st := suppliedTexts[lang]
-		if st == nil {
-			st = new([numTexts]string)
-			suppliedTexts[lang] = st
+		next := map[string]*[numTexts]string{}
+		if old := suppliedTexts.Load(); old != nil {
+			next = make(map[string]*[numTexts]string, len(*old)+1)
+			maps.Copy(next, *old)
+		}
+		var st [numTexts]string
+		if prev := next[lang]; prev != nil {
+			st = *prev
 		}
 		for i, key := range keyOfText {
 			if s, ok := t.Texts[key]; ok {
 				st[i] = s
 			}
 		}
+		next[lang] = &st
+		suppliedTexts.Store(&next)
 	}
-	s := supplied[lang]
+	next := map[string]Translation{}
+	if old := supplied.Load(); old != nil {
+		next = make(map[string]Translation, len(*old)+1)
+		maps.Copy(next, *old)
+	}
+	s := next[lang]
 	if t.ItemsCount != nil {
 		s.ItemsCount = t.ItemsCount
 	}
@@ -2145,6 +1800,12 @@ func Supply(lang string, t Translation) {
 	if t.ToastSiteNeedLogin != nil {
 		s.ToastSiteNeedLogin = t.ToastSiteNeedLogin
 	}
+	if t.ToastReloginDone != nil {
+		s.ToastReloginDone = t.ToastReloginDone
+	}
+	if t.ToastReloginFailed != nil {
+		s.ToastReloginFailed = t.ToastReloginFailed
+	}
 	if t.ToastSiteDisabled != nil {
 		s.ToastSiteDisabled = t.ToastSiteDisabled
 	}
@@ -2166,7 +1827,8 @@ func Supply(lang string, t Translation) {
 	if t.QuitConfirmBody != nil {
 		s.QuitConfirmBody = t.QuitConfirmBody
 	}
-	supplied[lang] = s
+	next[lang] = s
+	supplied.Store(&next)
 	Catalog.Add(lang)
 }
 
@@ -2183,182 +1845,189 @@ func (msgs Messages) arg(s string) string {
 // in the language the app shows under cx.
 //
 // The app's name, which its packages list it under in each language.
-func AppName(cx *core.Scope) string { return For(cx).AppName() }
+func AppName(cx *core.Scope) string { return textFor(cx, textAppName) }
 
 // AppName is the package's AppName in the language of msgs.
 func (msgs Messages) AppName() string { return msgs.text(textAppName) }
 
 // TabFiles says "Files"
 // in the language the app shows under cx.
-func TabFiles(cx *core.Scope) string { return For(cx).TabFiles() }
+func TabFiles(cx *core.Scope) string { return textFor(cx, textTabFiles) }
 
 // TabFiles is the package's TabFiles in the language of msgs.
 func (msgs Messages) TabFiles() string { return msgs.text(textTabFiles) }
 
 // TabTransfers says "Transfers"
 // in the language the app shows under cx.
-func TabTransfers(cx *core.Scope) string { return For(cx).TabTransfers() }
+func TabTransfers(cx *core.Scope) string { return textFor(cx, textTabTransfers) }
 
 // TabTransfers is the package's TabTransfers in the language of msgs.
 func (msgs Messages) TabTransfers() string { return msgs.text(textTabTransfers) }
 
 // TabSettings says "Settings"
 // in the language the app shows under cx.
-func TabSettings(cx *core.Scope) string { return For(cx).TabSettings() }
+func TabSettings(cx *core.Scope) string { return textFor(cx, textTabSettings) }
 
 // TabSettings is the package's TabSettings in the language of msgs.
 func (msgs Messages) TabSettings() string { return msgs.text(textTabSettings) }
 
 // TabLabel says "Main navigation"
 // in the language the app shows under cx.
-func TabLabel(cx *core.Scope) string { return For(cx).TabLabel() }
+func TabLabel(cx *core.Scope) string { return textFor(cx, textTabLabel) }
 
 // TabLabel is the package's TabLabel in the language of msgs.
 func (msgs Messages) TabLabel() string { return msgs.text(textTabLabel) }
 
 // SiteSwitchLabel says "Switch OpenList site"
 // in the language the app shows under cx.
-func SiteSwitchLabel(cx *core.Scope) string { return For(cx).SiteSwitchLabel() }
+func SiteSwitchLabel(cx *core.Scope) string { return textFor(cx, textSiteSwitchLabel) }
 
 // SiteSwitchLabel is the package's SiteSwitchLabel in the language of msgs.
 func (msgs Messages) SiteSwitchLabel() string { return msgs.text(textSiteSwitchLabel) }
 
 // HeaderAddSite says "+ Add site"
 // in the language the app shows under cx.
-func HeaderAddSite(cx *core.Scope) string { return For(cx).HeaderAddSite() }
+func HeaderAddSite(cx *core.Scope) string { return textFor(cx, textHeaderAddSite) }
 
 // HeaderAddSite is the package's HeaderAddSite in the language of msgs.
 func (msgs Messages) HeaderAddSite() string { return msgs.text(textHeaderAddSite) }
 
 // NewOrUploadLabel says "New or upload"
 // in the language the app shows under cx.
-func NewOrUploadLabel(cx *core.Scope) string { return For(cx).NewOrUploadLabel() }
+func NewOrUploadLabel(cx *core.Scope) string { return textFor(cx, textNewOrUploadLabel) }
 
 // NewOrUploadLabel is the package's NewOrUploadLabel in the language of msgs.
 func (msgs Messages) NewOrUploadLabel() string { return msgs.text(textNewOrUploadLabel) }
 
 // RefreshDirLabel says "Refresh this folder"
 // in the language the app shows under cx.
-func RefreshDirLabel(cx *core.Scope) string { return For(cx).RefreshDirLabel() }
+func RefreshDirLabel(cx *core.Scope) string { return textFor(cx, textRefreshDirLabel) }
 
 // RefreshDirLabel is the package's RefreshDirLabel in the language of msgs.
 func (msgs Messages) RefreshDirLabel() string { return msgs.text(textRefreshDirLabel) }
 
 // NoSiteName says "No site"
 // in the language the app shows under cx.
-func NoSiteName(cx *core.Scope) string { return For(cx).NoSiteName() }
+func NoSiteName(cx *core.Scope) string { return textFor(cx, textNoSiteName) }
 
 // NoSiteName is the package's NoSiteName in the language of msgs.
 func (msgs Messages) NoSiteName() string { return msgs.text(textNoSiteName) }
 
 // SearchPlaceholder says "Search file names or storage folders..."
 // in the language the app shows under cx.
-func SearchPlaceholder(cx *core.Scope) string { return For(cx).SearchPlaceholder() }
+func SearchPlaceholder(cx *core.Scope) string { return textFor(cx, textSearchPlaceholder) }
 
 // SearchPlaceholder is the package's SearchPlaceholder in the language of msgs.
 func (msgs Messages) SearchPlaceholder() string { return msgs.text(textSearchPlaceholder) }
 
 // SearchLabel says "Search files"
 // in the language the app shows under cx.
-func SearchLabel(cx *core.Scope) string { return For(cx).SearchLabel() }
+func SearchLabel(cx *core.Scope) string { return textFor(cx, textSearchLabel) }
 
 // SearchLabel is the package's SearchLabel in the language of msgs.
 func (msgs Messages) SearchLabel() string { return msgs.text(textSearchLabel) }
 
 // ClearSearchLabel says "Clear search"
 // in the language the app shows under cx.
-func ClearSearchLabel(cx *core.Scope) string { return For(cx).ClearSearchLabel() }
+func ClearSearchLabel(cx *core.Scope) string { return textFor(cx, textClearSearchLabel) }
 
 // ClearSearchLabel is the package's ClearSearchLabel in the language of msgs.
 func (msgs Messages) ClearSearchLabel() string { return msgs.text(textClearSearchLabel) }
 
 // ScopeLabel says "Search scope"
 // in the language the app shows under cx.
-func ScopeLabel(cx *core.Scope) string { return For(cx).ScopeLabel() }
+func ScopeLabel(cx *core.Scope) string { return textFor(cx, textScopeLabel) }
 
 // ScopeLabel is the package's ScopeLabel in the language of msgs.
 func (msgs Messages) ScopeLabel() string { return msgs.text(textScopeLabel) }
 
 // ScopeCurrent says "This folder"
 // in the language the app shows under cx.
-func ScopeCurrent(cx *core.Scope) string { return For(cx).ScopeCurrent() }
+func ScopeCurrent(cx *core.Scope) string { return textFor(cx, textScopeCurrent) }
 
 // ScopeCurrent is the package's ScopeCurrent in the language of msgs.
 func (msgs Messages) ScopeCurrent() string { return msgs.text(textScopeCurrent) }
 
 // ScopeGlobal says "Everywhere"
 // in the language the app shows under cx.
-func ScopeGlobal(cx *core.Scope) string { return For(cx).ScopeGlobal() }
+func ScopeGlobal(cx *core.Scope) string { return textFor(cx, textScopeGlobal) }
 
 // ScopeGlobal is the package's ScopeGlobal in the language of msgs.
 func (msgs Messages) ScopeGlobal() string { return msgs.text(textScopeGlobal) }
 
 // ParentDirLabel says "Back to parent folder"
 // in the language the app shows under cx.
-func ParentDirLabel(cx *core.Scope) string { return For(cx).ParentDirLabel() }
+func ParentDirLabel(cx *core.Scope) string { return textFor(cx, textParentDirLabel) }
 
 // ParentDirLabel is the package's ParentDirLabel in the language of msgs.
 func (msgs Messages) ParentDirLabel() string { return msgs.text(textParentDirLabel) }
 
 // SortName says "Name"
 // in the language the app shows under cx.
-func SortName(cx *core.Scope) string { return For(cx).SortName() }
+func SortName(cx *core.Scope) string { return textFor(cx, textSortName) }
 
 // SortName is the package's SortName in the language of msgs.
 func (msgs Messages) SortName() string { return msgs.text(textSortName) }
 
 // SortSize says "Size"
 // in the language the app shows under cx.
-func SortSize(cx *core.Scope) string { return For(cx).SortSize() }
+func SortSize(cx *core.Scope) string { return textFor(cx, textSortSize) }
 
 // SortSize is the package's SortSize in the language of msgs.
 func (msgs Messages) SortSize() string { return msgs.text(textSortSize) }
 
 // SortDate says "Date"
 // in the language the app shows under cx.
-func SortDate(cx *core.Scope) string { return For(cx).SortDate() }
+func SortDate(cx *core.Scope) string { return textFor(cx, textSortDate) }
 
 // SortDate is the package's SortDate in the language of msgs.
 func (msgs Messages) SortDate() string { return msgs.text(textSortDate) }
 
 // SortToggleLabel says "Change the sort order"
 // in the language the app shows under cx.
-func SortToggleLabel(cx *core.Scope) string { return For(cx).SortToggleLabel() }
+func SortToggleLabel(cx *core.Scope) string { return textFor(cx, textSortToggleLabel) }
 
 // SortToggleLabel is the package's SortToggleLabel in the language of msgs.
 func (msgs Messages) SortToggleLabel() string { return msgs.text(textSortToggleLabel) }
 
+// SortDirLabel says "Reverse the sort order"
+// in the language the app shows under cx.
+func SortDirLabel(cx *core.Scope) string { return textFor(cx, textSortDirLabel) }
+
+// SortDirLabel is the package's SortDirLabel in the language of msgs.
+func (msgs Messages) SortDirLabel() string { return msgs.text(textSortDirLabel) }
+
 // ViewToggleLabel says "Switch between list and grid"
 // in the language the app shows under cx.
-func ViewToggleLabel(cx *core.Scope) string { return For(cx).ViewToggleLabel() }
+func ViewToggleLabel(cx *core.Scope) string { return textFor(cx, textViewToggleLabel) }
 
 // ViewToggleLabel is the package's ViewToggleLabel in the language of msgs.
 func (msgs Messages) ViewToggleLabel() string { return msgs.text(textViewToggleLabel) }
 
 // ViewGridShort says "Grid"
 // in the language the app shows under cx.
-func ViewGridShort(cx *core.Scope) string { return For(cx).ViewGridShort() }
+func ViewGridShort(cx *core.Scope) string { return textFor(cx, textViewGridShort) }
 
 // ViewGridShort is the package's ViewGridShort in the language of msgs.
 func (msgs Messages) ViewGridShort() string { return msgs.text(textViewGridShort) }
 
 // ViewListShort says "List"
 // in the language the app shows under cx.
-func ViewListShort(cx *core.Scope) string { return For(cx).ViewListShort() }
+func ViewListShort(cx *core.Scope) string { return textFor(cx, textViewListShort) }
 
 // ViewListShort is the package's ViewListShort in the language of msgs.
 func (msgs Messages) ViewListShort() string { return msgs.text(textViewListShort) }
 
 // BreadcrumbLabel says "Folder path"
 // in the language the app shows under cx.
-func BreadcrumbLabel(cx *core.Scope) string { return For(cx).BreadcrumbLabel() }
+func BreadcrumbLabel(cx *core.Scope) string { return textFor(cx, textBreadcrumbLabel) }
 
 // BreadcrumbLabel is the package's BreadcrumbLabel in the language of msgs.
 func (msgs Messages) BreadcrumbLabel() string { return msgs.text(textBreadcrumbLabel) }
 
 // RootName says "Root"
 // in the language the app shows under cx.
-func RootName(cx *core.Scope) string { return For(cx).RootName() }
+func RootName(cx *core.Scope) string { return textFor(cx, textRootName) }
 
 // RootName is the package's RootName in the language of msgs.
 func (msgs Messages) RootName() string { return msgs.text(textRootName) }
@@ -2372,9 +2041,30 @@ func (msgs Messages) ItemsCount(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ItemsCount(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ItemsCount; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "itemsCount", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ItemsCount; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "itemsCount", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ItemsCount; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2409,9 +2099,30 @@ func (msgs Messages) DriverLabel(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.DriverLabel(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].DriverLabel; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "driverLabel", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].DriverLabel; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "driverLabel", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].DriverLabel; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2424,14 +2135,14 @@ func (msgs Messages) DriverLabel(name string) string {
 
 // MultiStorage says "Multiple storages"
 // in the language the app shows under cx.
-func MultiStorage(cx *core.Scope) string { return For(cx).MultiStorage() }
+func MultiStorage(cx *core.Scope) string { return textFor(cx, textMultiStorage) }
 
 // MultiStorage is the package's MultiStorage in the language of msgs.
 func (msgs Messages) MultiStorage() string { return msgs.text(textMultiStorage) }
 
 // FolderKind says "Folder"
 // in the language the app shows under cx.
-func FolderKind(cx *core.Scope) string { return For(cx).FolderKind() }
+func FolderKind(cx *core.Scope) string { return textFor(cx, textFolderKind) }
 
 // FolderKind is the package's FolderKind in the language of msgs.
 func (msgs Messages) FolderKind() string { return msgs.text(textFolderKind) }
@@ -2445,9 +2156,30 @@ func (msgs Messages) MoreActionsLabel(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.MoreActionsLabel(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].MoreActionsLabel; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "moreActionsLabel", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].MoreActionsLabel; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "moreActionsLabel", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].MoreActionsLabel; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2460,14 +2192,14 @@ func (msgs Messages) MoreActionsLabel(name string) string {
 
 // Searching says "Searching..."
 // in the language the app shows under cx.
-func Searching(cx *core.Scope) string { return For(cx).Searching() }
+func Searching(cx *core.Scope) string { return textFor(cx, textSearching) }
 
 // Searching is the package's Searching in the language of msgs.
 func (msgs Messages) Searching() string { return msgs.text(textSearching) }
 
 // Loading says "Loading..."
 // in the language the app shows under cx.
-func Loading(cx *core.Scope) string { return For(cx).Loading() }
+func Loading(cx *core.Scope) string { return textFor(cx, textLoading) }
 
 // Loading is the package's Loading in the language of msgs.
 func (msgs Messages) Loading() string { return msgs.text(textLoading) }
@@ -2476,84 +2208,91 @@ func (msgs Messages) Loading() string { return msgs.text(textLoading) }
 // in the language the app shows under cx.
 //
 // Title of the error shown in place of a folder's files.
-func LoadFailed(cx *core.Scope) string { return For(cx).LoadFailed() }
+func LoadFailed(cx *core.Scope) string { return textFor(cx, textLoadFailed) }
 
 // LoadFailed is the package's LoadFailed in the language of msgs.
 func (msgs Messages) LoadFailed() string { return msgs.text(textLoadFailed) }
 
+// Unreachable says "Could not reach the server"
+// in the language the app shows under cx.
+func Unreachable(cx *core.Scope) string { return textFor(cx, textUnreachable) }
+
+// Unreachable is the package's Unreachable in the language of msgs.
+func (msgs Messages) Unreachable() string { return msgs.text(textUnreachable) }
+
 // Retry says "Retry"
 // in the language the app shows under cx.
-func Retry(cx *core.Scope) string { return For(cx).Retry() }
+func Retry(cx *core.Scope) string { return textFor(cx, textRetry) }
 
 // Retry is the package's Retry in the language of msgs.
 func (msgs Messages) Retry() string { return msgs.text(textRetry) }
 
 // NeedLoginDesc says "This site asks you to sign in to see this folder."
 // in the language the app shows under cx.
-func NeedLoginDesc(cx *core.Scope) string { return For(cx).NeedLoginDesc() }
+func NeedLoginDesc(cx *core.Scope) string { return textFor(cx, textNeedLoginDesc) }
 
 // NeedLoginDesc is the package's NeedLoginDesc in the language of msgs.
 func (msgs Messages) NeedLoginDesc() string { return msgs.text(textNeedLoginDesc) }
 
 // SignInAction says "Sign in"
 // in the language the app shows under cx.
-func SignInAction(cx *core.Scope) string { return For(cx).SignInAction() }
+func SignInAction(cx *core.Scope) string { return textFor(cx, textSignInAction) }
 
 // SignInAction is the package's SignInAction in the language of msgs.
 func (msgs Messages) SignInAction() string { return msgs.text(textSignInAction) }
 
 // SignOutAction says "Sign out"
 // in the language the app shows under cx.
-func SignOutAction(cx *core.Scope) string { return For(cx).SignOutAction() }
+func SignOutAction(cx *core.Scope) string { return textFor(cx, textSignOutAction) }
 
 // SignOutAction is the package's SignOutAction in the language of msgs.
 func (msgs Messages) SignOutAction() string { return msgs.text(textSignOutAction) }
 
 // EmptyDirTitle says "This folder is empty"
 // in the language the app shows under cx.
-func EmptyDirTitle(cx *core.Scope) string { return For(cx).EmptyDirTitle() }
+func EmptyDirTitle(cx *core.Scope) string { return textFor(cx, textEmptyDirTitle) }
 
 // EmptyDirTitle is the package's EmptyDirTitle in the language of msgs.
 func (msgs Messages) EmptyDirTitle() string { return msgs.text(textEmptyDirTitle) }
 
 // EmptyDirDesc says "Tap \"+\" to upload files, create a folder or start an offline download"
 // in the language the app shows under cx.
-func EmptyDirDesc(cx *core.Scope) string { return For(cx).EmptyDirDesc() }
+func EmptyDirDesc(cx *core.Scope) string { return textFor(cx, textEmptyDirDesc) }
 
 // EmptyDirDesc is the package's EmptyDirDesc in the language of msgs.
 func (msgs Messages) EmptyDirDesc() string { return msgs.text(textEmptyDirDesc) }
 
 // EmptySearchTitle says "No matching files"
 // in the language the app shows under cx.
-func EmptySearchTitle(cx *core.Scope) string { return For(cx).EmptySearchTitle() }
+func EmptySearchTitle(cx *core.Scope) string { return textFor(cx, textEmptySearchTitle) }
 
 // EmptySearchTitle is the package's EmptySearchTitle in the language of msgs.
 func (msgs Messages) EmptySearchTitle() string { return msgs.text(textEmptySearchTitle) }
 
 // EmptySearchDesc says "Try other keywords or search everywhere"
 // in the language the app shows under cx.
-func EmptySearchDesc(cx *core.Scope) string { return For(cx).EmptySearchDesc() }
+func EmptySearchDesc(cx *core.Scope) string { return textFor(cx, textEmptySearchDesc) }
 
 // EmptySearchDesc is the package's EmptySearchDesc in the language of msgs.
 func (msgs Messages) EmptySearchDesc() string { return msgs.text(textEmptySearchDesc) }
 
 // NoSitesTitle says "Connect your first OpenList server"
 // in the language the app shows under cx.
-func NoSitesTitle(cx *core.Scope) string { return For(cx).NoSitesTitle() }
+func NoSitesTitle(cx *core.Scope) string { return textFor(cx, textNoSitesTitle) }
 
 // NoSitesTitle is the package's NoSitesTitle in the language of msgs.
 func (msgs Messages) NoSitesTitle() string { return msgs.text(textNoSitesTitle) }
 
 // NoSitesDesc says "Add the address of your OpenList server to browse and manage its files from this device."
 // in the language the app shows under cx.
-func NoSitesDesc(cx *core.Scope) string { return For(cx).NoSitesDesc() }
+func NoSitesDesc(cx *core.Scope) string { return textFor(cx, textNoSitesDesc) }
 
 // NoSitesDesc is the package's NoSitesDesc in the language of msgs.
 func (msgs Messages) NoSitesDesc() string { return msgs.text(textNoSitesDesc) }
 
 // AddSiteAction says "Add site"
 // in the language the app shows under cx.
-func AddSiteAction(cx *core.Scope) string { return For(cx).AddSiteAction() }
+func AddSiteAction(cx *core.Scope) string { return textFor(cx, textAddSiteAction) }
 
 // AddSiteAction is the package's AddSiteAction in the language of msgs.
 func (msgs Messages) AddSiteAction() string { return msgs.text(textAddSiteAction) }
@@ -2567,9 +2306,30 @@ func (msgs Messages) SelectedCount(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.SelectedCount(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].SelectedCount; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "selectedCount", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].SelectedCount; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "selectedCount", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].SelectedCount; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2598,133 +2358,133 @@ func (msgs Messages) SelectedCount(count int) string {
 
 // SelectAll says "Select all"
 // in the language the app shows under cx.
-func SelectAll(cx *core.Scope) string { return For(cx).SelectAll() }
+func SelectAll(cx *core.Scope) string { return textFor(cx, textSelectAll) }
 
 // SelectAll is the package's SelectAll in the language of msgs.
 func (msgs Messages) SelectAll() string { return msgs.text(textSelectAll) }
 
 // DeselectAll says "Deselect all"
 // in the language the app shows under cx.
-func DeselectAll(cx *core.Scope) string { return For(cx).DeselectAll() }
+func DeselectAll(cx *core.Scope) string { return textFor(cx, textDeselectAll) }
 
 // DeselectAll is the package's DeselectAll in the language of msgs.
 func (msgs Messages) DeselectAll() string { return msgs.text(textDeselectAll) }
 
 // SelectDone says "Done"
 // in the language the app shows under cx.
-func SelectDone(cx *core.Scope) string { return For(cx).SelectDone() }
+func SelectDone(cx *core.Scope) string { return textFor(cx, textSelectDone) }
 
 // SelectDone is the package's SelectDone in the language of msgs.
 func (msgs Messages) SelectDone() string { return msgs.text(textSelectDone) }
 
 // BatchLabel says "Batch actions"
 // in the language the app shows under cx.
-func BatchLabel(cx *core.Scope) string { return For(cx).BatchLabel() }
+func BatchLabel(cx *core.Scope) string { return textFor(cx, textBatchLabel) }
 
 // BatchLabel is the package's BatchLabel in the language of msgs.
 func (msgs Messages) BatchLabel() string { return msgs.text(textBatchLabel) }
 
 // BatchDownload says "Download"
 // in the language the app shows under cx.
-func BatchDownload(cx *core.Scope) string { return For(cx).BatchDownload() }
+func BatchDownload(cx *core.Scope) string { return textFor(cx, textBatchDownload) }
 
 // BatchDownload is the package's BatchDownload in the language of msgs.
 func (msgs Messages) BatchDownload() string { return msgs.text(textBatchDownload) }
 
 // BatchCopyLink says "Copy links"
 // in the language the app shows under cx.
-func BatchCopyLink(cx *core.Scope) string { return For(cx).BatchCopyLink() }
+func BatchCopyLink(cx *core.Scope) string { return textFor(cx, textBatchCopyLink) }
 
 // BatchCopyLink is the package's BatchCopyLink in the language of msgs.
 func (msgs Messages) BatchCopyLink() string { return msgs.text(textBatchCopyLink) }
 
 // BatchMove says "Move"
 // in the language the app shows under cx.
-func BatchMove(cx *core.Scope) string { return For(cx).BatchMove() }
+func BatchMove(cx *core.Scope) string { return textFor(cx, textBatchMove) }
 
 // BatchMove is the package's BatchMove in the language of msgs.
 func (msgs Messages) BatchMove() string { return msgs.text(textBatchMove) }
 
 // BatchDelete says "Delete"
 // in the language the app shows under cx.
-func BatchDelete(cx *core.Scope) string { return For(cx).BatchDelete() }
+func BatchDelete(cx *core.Scope) string { return textFor(cx, textBatchDelete) }
 
 // BatchDelete is the package's BatchDelete in the language of msgs.
 func (msgs Messages) BatchDelete() string { return msgs.text(textBatchDelete) }
 
 // FabLabel says "Open quick actions"
 // in the language the app shows under cx.
-func FabLabel(cx *core.Scope) string { return For(cx).FabLabel() }
+func FabLabel(cx *core.Scope) string { return textFor(cx, textFabLabel) }
 
 // FabLabel is the package's FabLabel in the language of msgs.
 func (msgs Messages) FabLabel() string { return msgs.text(textFabLabel) }
 
 // FabCloseLabel says "Close quick actions"
 // in the language the app shows under cx.
-func FabCloseLabel(cx *core.Scope) string { return For(cx).FabCloseLabel() }
+func FabCloseLabel(cx *core.Scope) string { return textFor(cx, textFabCloseLabel) }
 
 // FabCloseLabel is the package's FabCloseLabel in the language of msgs.
 func (msgs Messages) FabCloseLabel() string { return msgs.text(textFabCloseLabel) }
 
 // FabToggleSelect says "Toggle checkboxes"
 // in the language the app shows under cx.
-func FabToggleSelect(cx *core.Scope) string { return For(cx).FabToggleSelect() }
+func FabToggleSelect(cx *core.Scope) string { return textFor(cx, textFabToggleSelect) }
 
 // FabToggleSelect is the package's FabToggleSelect in the language of msgs.
 func (msgs Messages) FabToggleSelect() string { return msgs.text(textFabToggleSelect) }
 
 // FabOffline says "Offline download"
 // in the language the app shows under cx.
-func FabOffline(cx *core.Scope) string { return For(cx).FabOffline() }
+func FabOffline(cx *core.Scope) string { return textFor(cx, textFabOffline) }
 
 // FabOffline is the package's FabOffline in the language of msgs.
 func (msgs Messages) FabOffline() string { return msgs.text(textFabOffline) }
 
 // FabNewFile says "New file"
 // in the language the app shows under cx.
-func FabNewFile(cx *core.Scope) string { return For(cx).FabNewFile() }
+func FabNewFile(cx *core.Scope) string { return textFor(cx, textFabNewFile) }
 
 // FabNewFile is the package's FabNewFile in the language of msgs.
 func (msgs Messages) FabNewFile() string { return msgs.text(textFabNewFile) }
 
 // FabMkdir says "New folder"
 // in the language the app shows under cx.
-func FabMkdir(cx *core.Scope) string { return For(cx).FabMkdir() }
+func FabMkdir(cx *core.Scope) string { return textFor(cx, textFabMkdir) }
 
 // FabMkdir is the package's FabMkdir in the language of msgs.
 func (msgs Messages) FabMkdir() string { return msgs.text(textFabMkdir) }
 
 // FabUpload says "Upload files"
 // in the language the app shows under cx.
-func FabUpload(cx *core.Scope) string { return For(cx).FabUpload() }
+func FabUpload(cx *core.Scope) string { return textFor(cx, textFabUpload) }
 
 // FabUpload is the package's FabUpload in the language of msgs.
 func (msgs Messages) FabUpload() string { return msgs.text(textFabUpload) }
 
 // FabRefresh says "Refresh folder"
 // in the language the app shows under cx.
-func FabRefresh(cx *core.Scope) string { return For(cx).FabRefresh() }
+func FabRefresh(cx *core.Scope) string { return textFor(cx, textFabRefresh) }
 
 // FabRefresh is the package's FabRefresh in the language of msgs.
 func (msgs Messages) FabRefresh() string { return msgs.text(textFabRefresh) }
 
 // ToastRefreshed says "Folder refreshed"
 // in the language the app shows under cx.
-func ToastRefreshed(cx *core.Scope) string { return For(cx).ToastRefreshed() }
+func ToastRefreshed(cx *core.Scope) string { return textFor(cx, textToastRefreshed) }
 
 // ToastRefreshed is the package's ToastRefreshed in the language of msgs.
 func (msgs Messages) ToastRefreshed() string { return msgs.text(textToastRefreshed) }
 
 // ToastEnteredSelect says "Selection mode on"
 // in the language the app shows under cx.
-func ToastEnteredSelect(cx *core.Scope) string { return For(cx).ToastEnteredSelect() }
+func ToastEnteredSelect(cx *core.Scope) string { return textFor(cx, textToastEnteredSelect) }
 
 // ToastEnteredSelect is the package's ToastEnteredSelect in the language of msgs.
 func (msgs Messages) ToastEnteredSelect() string { return msgs.text(textToastEnteredSelect) }
 
 // ToastFoldersNoDownload says "Folders can't be downloaded directly yet"
 // in the language the app shows under cx.
-func ToastFoldersNoDownload(cx *core.Scope) string { return For(cx).ToastFoldersNoDownload() }
+func ToastFoldersNoDownload(cx *core.Scope) string { return textFor(cx, textToastFoldersNoDownload) }
 
 // ToastFoldersNoDownload is the package's ToastFoldersNoDownload in the language of msgs.
 func (msgs Messages) ToastFoldersNoDownload() string { return msgs.text(textToastFoldersNoDownload) }
@@ -2738,9 +2498,30 @@ func (msgs Messages) ToastDownloadQueued(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastDownloadQueued(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastDownloadQueued; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastDownloadQueued", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastDownloadQueued; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastDownloadQueued", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastDownloadQueued; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2776,9 +2557,30 @@ func (msgs Messages) ToastLinksCopied(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastLinksCopied(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastLinksCopied; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastLinksCopied", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastLinksCopied; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastLinksCopied", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastLinksCopied; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2807,14 +2609,14 @@ func (msgs Messages) ToastLinksCopied(count int) string {
 
 // ToastMountNoMove says "Storage roots can't be moved"
 // in the language the app shows under cx.
-func ToastMountNoMove(cx *core.Scope) string { return For(cx).ToastMountNoMove() }
+func ToastMountNoMove(cx *core.Scope) string { return textFor(cx, textToastMountNoMove) }
 
 // ToastMountNoMove is the package's ToastMountNoMove in the language of msgs.
 func (msgs Messages) ToastMountNoMove() string { return msgs.text(textToastMountNoMove) }
 
 // ToastMountNoDelete says "Storage roots can't be deleted"
 // in the language the app shows under cx.
-func ToastMountNoDelete(cx *core.Scope) string { return For(cx).ToastMountNoDelete() }
+func ToastMountNoDelete(cx *core.Scope) string { return textFor(cx, textToastMountNoDelete) }
 
 // ToastMountNoDelete is the package's ToastMountNoDelete in the language of msgs.
 func (msgs Messages) ToastMountNoDelete() string { return msgs.text(textToastMountNoDelete) }
@@ -2830,9 +2632,30 @@ func (msgs Messages) ToastMoved(count int, folder string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastMoved(count, folder))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastMoved; f != nil {
-			return f(count, folder)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastMoved", count, folder); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastMoved; f != nil {
+					return f(count, folder)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastMoved", count, folder); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastMoved; f != nil {
+					return f(count, folder)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2874,9 +2697,30 @@ func (msgs Messages) ToastDeleted(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastDeleted(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastDeleted; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastDeleted", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastDeleted; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastDeleted", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastDeleted; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2905,7 +2749,7 @@ func (msgs Messages) ToastDeleted(count int) string {
 
 // ToastSkippedMounts says "(Storage roots were skipped)"
 // in the language the app shows under cx.
-func ToastSkippedMounts(cx *core.Scope) string { return For(cx).ToastSkippedMounts() }
+func ToastSkippedMounts(cx *core.Scope) string { return textFor(cx, textToastSkippedMounts) }
 
 // ToastSkippedMounts is the package's ToastSkippedMounts in the language of msgs.
 func (msgs Messages) ToastSkippedMounts() string { return msgs.text(textToastSkippedMounts) }
@@ -2919,9 +2763,30 @@ func (msgs Messages) ToastFolderCreated(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastFolderCreated(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastFolderCreated; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastFolderCreated", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastFolderCreated; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastFolderCreated", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastFolderCreated; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2941,9 +2806,30 @@ func (msgs Messages) ToastFileCreated(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastFileCreated(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastFileCreated; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastFileCreated", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastFileCreated; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastFileCreated", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastFileCreated; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -2956,7 +2842,7 @@ func (msgs Messages) ToastFileCreated(name string) string {
 
 // ToastRenamed says "Renamed"
 // in the language the app shows under cx.
-func ToastRenamed(cx *core.Scope) string { return For(cx).ToastRenamed() }
+func ToastRenamed(cx *core.Scope) string { return textFor(cx, textToastRenamed) }
 
 // ToastRenamed is the package's ToastRenamed in the language of msgs.
 func (msgs Messages) ToastRenamed() string { return msgs.text(textToastRenamed) }
@@ -2970,9 +2856,30 @@ func (msgs Messages) ToastUploadQueued(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastUploadQueued(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastUploadQueued; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastUploadQueued", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastUploadQueued; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastUploadQueued", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastUploadQueued; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3008,9 +2915,30 @@ func (msgs Messages) ToastOfflineAdded(dir string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastOfflineAdded(dir))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastOfflineAdded; f != nil {
-			return f(dir)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastOfflineAdded", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastOfflineAdded; f != nil {
+					return f(dir)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastOfflineAdded", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastOfflineAdded; f != nil {
+					return f(dir)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3030,9 +2958,30 @@ func (msgs Messages) ToastSwitchedSite(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSwitchedSite(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSwitchedSite; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSwitchedSite", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSwitchedSite; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSwitchedSite", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSwitchedSite; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3045,7 +2994,7 @@ func (msgs Messages) ToastSwitchedSite(name string) string {
 
 // ToastSiteRemoved says "Site removed"
 // in the language the app shows under cx.
-func ToastSiteRemoved(cx *core.Scope) string { return For(cx).ToastSiteRemoved() }
+func ToastSiteRemoved(cx *core.Scope) string { return textFor(cx, textToastSiteRemoved) }
 
 // ToastSiteRemoved is the package's ToastSiteRemoved in the language of msgs.
 func (msgs Messages) ToastSiteRemoved() string { return msgs.text(textToastSiteRemoved) }
@@ -3059,9 +3008,30 @@ func (msgs Messages) ToastSiteConnected(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSiteConnected(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSiteConnected; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSiteConnected", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSiteConnected; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSiteConnected", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSiteConnected; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3074,7 +3044,7 @@ func (msgs Messages) ToastSiteConnected(name string) string {
 
 // ToastCacheCleared says "Local cache cleared"
 // in the language the app shows under cx.
-func ToastCacheCleared(cx *core.Scope) string { return For(cx).ToastCacheCleared() }
+func ToastCacheCleared(cx *core.Scope) string { return textFor(cx, textToastCacheCleared) }
 
 // ToastCacheCleared is the package's ToastCacheCleared in the language of msgs.
 func (msgs Messages) ToastCacheCleared() string { return msgs.text(textToastCacheCleared) }
@@ -3088,9 +3058,30 @@ func (msgs Messages) ToastLinkCopied(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastLinkCopied(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastLinkCopied; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastLinkCopied", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastLinkCopied; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastLinkCopied", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastLinkCopied; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3112,9 +3103,30 @@ func (msgs Messages) ToastSiteOk(name string, latency string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSiteOk(name, latency))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSiteOk; f != nil {
-			return f(name, latency)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSiteOk", name, latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSiteOk; f != nil {
+					return f(name, latency)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSiteOk", name, latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSiteOk; f != nil {
+					return f(name, latency)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3134,9 +3146,30 @@ func (msgs Messages) ToastSiteFail(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSiteFail(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSiteFail; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSiteFail", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSiteFail; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSiteFail", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSiteFail; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3156,9 +3189,30 @@ func (msgs Messages) ToastFilesDir(dir string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastFilesDir(dir))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastFilesDir; f != nil {
-			return f(dir)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastFilesDir", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastFilesDir; f != nil {
+					return f(dir)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastFilesDir", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastFilesDir; f != nil {
+					return f(dir)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3178,9 +3232,30 @@ func (msgs Messages) ToastOfflineDir(dir string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastOfflineDir(dir))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastOfflineDir; f != nil {
-			return f(dir)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastOfflineDir", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastOfflineDir; f != nil {
+					return f(dir)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastOfflineDir", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastOfflineDir; f != nil {
+					return f(dir)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3200,9 +3275,30 @@ func (msgs Messages) ToastLocalDir(dir string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastLocalDir(dir))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastLocalDir; f != nil {
-			return f(dir)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastLocalDir", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastLocalDir; f != nil {
+					return f(dir)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastLocalDir", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastLocalDir; f != nil {
+					return f(dir)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3222,9 +3318,30 @@ func (msgs Messages) ToastRetrying(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastRetrying(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastRetrying; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastRetrying", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastRetrying; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastRetrying", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastRetrying; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3237,28 +3354,28 @@ func (msgs Messages) ToastRetrying(name string) string {
 
 // ToastNoDone says "No finished tasks"
 // in the language the app shows under cx.
-func ToastNoDone(cx *core.Scope) string { return For(cx).ToastNoDone() }
+func ToastNoDone(cx *core.Scope) string { return textFor(cx, textToastNoDone) }
 
 // ToastNoDone is the package's ToastNoDone in the language of msgs.
 func (msgs Messages) ToastNoDone() string { return msgs.text(textToastNoDone) }
 
 // ToastClearedDone says "Finished tasks cleared"
 // in the language the app shows under cx.
-func ToastClearedDone(cx *core.Scope) string { return For(cx).ToastClearedDone() }
+func ToastClearedDone(cx *core.Scope) string { return textFor(cx, textToastClearedDone) }
 
 // ToastClearedDone is the package's ToastClearedDone in the language of msgs.
 func (msgs Messages) ToastClearedDone() string { return msgs.text(textToastClearedDone) }
 
 // ToastOfflineCleared says "Finished offline tasks cleared"
 // in the language the app shows under cx.
-func ToastOfflineCleared(cx *core.Scope) string { return For(cx).ToastOfflineCleared() }
+func ToastOfflineCleared(cx *core.Scope) string { return textFor(cx, textToastOfflineCleared) }
 
 // ToastOfflineCleared is the package's ToastOfflineCleared in the language of msgs.
 func (msgs Messages) ToastOfflineCleared() string { return msgs.text(textToastOfflineCleared) }
 
 // ToastSignedIn says "Signed in"
 // in the language the app shows under cx.
-func ToastSignedIn(cx *core.Scope) string { return For(cx).ToastSignedIn() }
+func ToastSignedIn(cx *core.Scope) string { return textFor(cx, textToastSignedIn) }
 
 // ToastSignedIn is the package's ToastSignedIn in the language of msgs.
 func (msgs Messages) ToastSignedIn() string { return msgs.text(textToastSignedIn) }
@@ -3272,9 +3389,30 @@ func (msgs Messages) ToastSignedOut(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSignedOut(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSignedOut; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSignedOut", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSignedOut; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSignedOut", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSignedOut; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3294,9 +3432,30 @@ func (msgs Messages) ToastError(message string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastError(message))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastError; f != nil {
-			return f(message)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastError", message); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastError; f != nil {
+					return f(message)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastError", message); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastError; f != nil {
+					return f(message)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3309,175 +3468,259 @@ func (msgs Messages) ToastError(message string) string {
 
 // ToastNoSite says "Add a site first"
 // in the language the app shows under cx.
-func ToastNoSite(cx *core.Scope) string { return For(cx).ToastNoSite() }
+func ToastNoSite(cx *core.Scope) string { return textFor(cx, textToastNoSite) }
 
 // ToastNoSite is the package's ToastNoSite in the language of msgs.
 func (msgs Messages) ToastNoSite() string { return msgs.text(textToastNoSite) }
 
 // ToastNothingToUpload says "No files were chosen"
 // in the language the app shows under cx.
-func ToastNothingToUpload(cx *core.Scope) string { return For(cx).ToastNothingToUpload() }
+func ToastNothingToUpload(cx *core.Scope) string { return textFor(cx, textToastNothingToUpload) }
 
 // ToastNothingToUpload is the package's ToastNothingToUpload in the language of msgs.
 func (msgs Messages) ToastNothingToUpload() string { return msgs.text(textToastNothingToUpload) }
 
 // ActionOpenDir says "Open folder"
 // in the language the app shows under cx.
-func ActionOpenDir(cx *core.Scope) string { return For(cx).ActionOpenDir() }
+func ActionOpenDir(cx *core.Scope) string { return textFor(cx, textActionOpenDir) }
 
 // ActionOpenDir is the package's ActionOpenDir in the language of msgs.
 func (msgs Messages) ActionOpenDir() string { return msgs.text(textActionOpenDir) }
 
 // ActionPreview says "Preview"
 // in the language the app shows under cx.
-func ActionPreview(cx *core.Scope) string { return For(cx).ActionPreview() }
+func ActionPreview(cx *core.Scope) string { return textFor(cx, textActionPreview) }
 
 // ActionPreview is the package's ActionPreview in the language of msgs.
 func (msgs Messages) ActionPreview() string { return msgs.text(textActionPreview) }
 
 // ActionDownload says "Download to this device"
 // in the language the app shows under cx.
-func ActionDownload(cx *core.Scope) string { return For(cx).ActionDownload() }
+func ActionDownload(cx *core.Scope) string { return textFor(cx, textActionDownload) }
 
 // ActionDownload is the package's ActionDownload in the language of msgs.
 func (msgs Messages) ActionDownload() string { return msgs.text(textActionDownload) }
 
 // ActionCopyLink says "Copy direct link"
 // in the language the app shows under cx.
-func ActionCopyLink(cx *core.Scope) string { return For(cx).ActionCopyLink() }
+func ActionCopyLink(cx *core.Scope) string { return textFor(cx, textActionCopyLink) }
 
 // ActionCopyLink is the package's ActionCopyLink in the language of msgs.
 func (msgs Messages) ActionCopyLink() string { return msgs.text(textActionCopyLink) }
 
 // ActionRename says "Rename"
 // in the language the app shows under cx.
-func ActionRename(cx *core.Scope) string { return For(cx).ActionRename() }
+func ActionRename(cx *core.Scope) string { return textFor(cx, textActionRename) }
 
 // ActionRename is the package's ActionRename in the language of msgs.
 func (msgs Messages) ActionRename() string { return msgs.text(textActionRename) }
 
 // ActionDelete says "Delete"
 // in the language the app shows under cx.
-func ActionDelete(cx *core.Scope) string { return For(cx).ActionDelete() }
+func ActionDelete(cx *core.Scope) string { return textFor(cx, textActionDelete) }
 
 // ActionDelete is the package's ActionDelete in the language of msgs.
 func (msgs Messages) ActionDelete() string { return msgs.text(textActionDelete) }
 
 // CloseSheetLabel says "Close panel"
 // in the language the app shows under cx.
-func CloseSheetLabel(cx *core.Scope) string { return For(cx).CloseSheetLabel() }
+func CloseSheetLabel(cx *core.Scope) string { return textFor(cx, textCloseSheetLabel) }
 
 // CloseSheetLabel is the package's CloseSheetLabel in the language of msgs.
 func (msgs Messages) CloseSheetLabel() string { return msgs.text(textCloseSheetLabel) }
 
 // SiteSwitcherTitle says "Switch OpenList site"
 // in the language the app shows under cx.
-func SiteSwitcherTitle(cx *core.Scope) string { return For(cx).SiteSwitcherTitle() }
+func SiteSwitcherTitle(cx *core.Scope) string { return textFor(cx, textSiteSwitcherTitle) }
 
 // SiteSwitcherTitle is the package's SiteSwitcherTitle in the language of msgs.
 func (msgs Messages) SiteSwitcherTitle() string { return msgs.text(textSiteSwitcherTitle) }
 
 // AddNewSite says "+ Add new site"
 // in the language the app shows under cx.
-func AddNewSite(cx *core.Scope) string { return For(cx).AddNewSite() }
+func AddNewSite(cx *core.Scope) string { return textFor(cx, textAddNewSite) }
 
 // AddNewSite is the package's AddNewSite in the language of msgs.
 func (msgs Messages) AddNewSite() string { return msgs.text(textAddNewSite) }
 
 // AddSiteTitle says "Add OpenList site"
 // in the language the app shows under cx.
-func AddSiteTitle(cx *core.Scope) string { return For(cx).AddSiteTitle() }
+func AddSiteTitle(cx *core.Scope) string { return textFor(cx, textAddSiteTitle) }
 
 // AddSiteTitle is the package's AddSiteTitle in the language of msgs.
 func (msgs Messages) AddSiteTitle() string { return msgs.text(textAddSiteTitle) }
 
 // SignInTitle says "Sign in to this site"
 // in the language the app shows under cx.
-func SignInTitle(cx *core.Scope) string { return For(cx).SignInTitle() }
+func SignInTitle(cx *core.Scope) string { return textFor(cx, textSignInTitle) }
 
 // SignInTitle is the package's SignInTitle in the language of msgs.
 func (msgs Messages) SignInTitle() string { return msgs.text(textSignInTitle) }
 
+// SignInExpiredTitle says "Sign in to this site again"
+// in the language the app shows under cx.
+func SignInExpiredTitle(cx *core.Scope) string { return textFor(cx, textSignInExpiredTitle) }
+
+// SignInExpiredTitle is the package's SignInExpiredTitle in the language of msgs.
+func (msgs Messages) SignInExpiredTitle() string { return msgs.text(textSignInExpiredTitle) }
+
+// SignInUserLabel says "Username"
+// in the language the app shows under cx.
+func SignInUserLabel(cx *core.Scope) string { return textFor(cx, textSignInUserLabel) }
+
+// SignInUserLabel is the package's SignInUserLabel in the language of msgs.
+func (msgs Messages) SignInUserLabel() string { return msgs.text(textSignInUserLabel) }
+
+// SignInPassLabel says "Password"
+// in the language the app shows under cx.
+func SignInPassLabel(cx *core.Scope) string { return textFor(cx, textSignInPassLabel) }
+
+// SignInPassLabel is the package's SignInPassLabel in the language of msgs.
+func (msgs Messages) SignInPassLabel() string { return msgs.text(textSignInPassLabel) }
+
+// SignInExpiredHint says "The sign-in expired, and the saved login could not renew it. Enter your password to continue."
+// in the language the app shows under cx.
+func SignInExpiredHint(cx *core.Scope) string { return textFor(cx, textSignInExpiredHint) }
+
+// SignInExpiredHint is the package's SignInExpiredHint in the language of msgs.
+func (msgs Messages) SignInExpiredHint() string { return msgs.text(textSignInExpiredHint) }
+
+// LoginModeLabel says "Sign-in method"
+// in the language the app shows under cx.
+func LoginModeLabel(cx *core.Scope) string { return textFor(cx, textLoginModeLabel) }
+
+// LoginModeLabel is the package's LoginModeLabel in the language of msgs.
+func (msgs Messages) LoginModeLabel() string { return msgs.text(textLoginModeLabel) }
+
+// LoginModeAccount says "Username & password (default)"
+// in the language the app shows under cx.
+func LoginModeAccount(cx *core.Scope) string { return textFor(cx, textLoginModeAccount) }
+
+// LoginModeAccount is the package's LoginModeAccount in the language of msgs.
+func (msgs Messages) LoginModeAccount() string { return msgs.text(textLoginModeAccount) }
+
+// LoginModeToken says "Access token"
+// in the language the app shows under cx.
+func LoginModeToken(cx *core.Scope) string { return textFor(cx, textLoginModeToken) }
+
+// LoginModeToken is the package's LoginModeToken in the language of msgs.
+func (msgs Messages) LoginModeToken() string { return msgs.text(textLoginModeToken) }
+
 // SiteNameLabel says "Site name *"
 // in the language the app shows under cx.
-func SiteNameLabel(cx *core.Scope) string { return For(cx).SiteNameLabel() }
+func SiteNameLabel(cx *core.Scope) string { return textFor(cx, textSiteNameLabel) }
 
 // SiteNameLabel is the package's SiteNameLabel in the language of msgs.
 func (msgs Messages) SiteNameLabel() string { return msgs.text(textSiteNameLabel) }
 
 // SiteNamePlaceholder says "For example: Studio server"
 // in the language the app shows under cx.
-func SiteNamePlaceholder(cx *core.Scope) string { return For(cx).SiteNamePlaceholder() }
+func SiteNamePlaceholder(cx *core.Scope) string { return textFor(cx, textSiteNamePlaceholder) }
 
 // SiteNamePlaceholder is the package's SiteNamePlaceholder in the language of msgs.
 func (msgs Messages) SiteNamePlaceholder() string { return msgs.text(textSiteNamePlaceholder) }
 
 // SiteNameError says "Enter a site name"
 // in the language the app shows under cx.
-func SiteNameError(cx *core.Scope) string { return For(cx).SiteNameError() }
+func SiteNameError(cx *core.Scope) string { return textFor(cx, textSiteNameError) }
 
 // SiteNameError is the package's SiteNameError in the language of msgs.
 func (msgs Messages) SiteNameError() string { return msgs.text(textSiteNameError) }
 
 // SiteUrlLabel says "Server address *"
 // in the language the app shows under cx.
-func SiteUrlLabel(cx *core.Scope) string { return For(cx).SiteUrlLabel() }
+func SiteUrlLabel(cx *core.Scope) string { return textFor(cx, textSiteUrlLabel) }
 
 // SiteUrlLabel is the package's SiteUrlLabel in the language of msgs.
 func (msgs Messages) SiteUrlLabel() string { return msgs.text(textSiteUrlLabel) }
 
 // SiteUrlPlaceholder says "https://pan.example.com"
 // in the language the app shows under cx.
-func SiteUrlPlaceholder(cx *core.Scope) string { return For(cx).SiteUrlPlaceholder() }
+func SiteUrlPlaceholder(cx *core.Scope) string { return textFor(cx, textSiteUrlPlaceholder) }
 
 // SiteUrlPlaceholder is the package's SiteUrlPlaceholder in the language of msgs.
 func (msgs Messages) SiteUrlPlaceholder() string { return msgs.text(textSiteUrlPlaceholder) }
 
 // SiteUrlError says "Enter a valid address starting with http:// or https://"
 // in the language the app shows under cx.
-func SiteUrlError(cx *core.Scope) string { return For(cx).SiteUrlError() }
+func SiteUrlError(cx *core.Scope) string { return textFor(cx, textSiteUrlError) }
 
 // SiteUrlError is the package's SiteUrlError in the language of msgs.
 func (msgs Messages) SiteUrlError() string { return msgs.text(textSiteUrlError) }
 
-// SiteTokenLabel says "Access token (optional)"
+// SiteTokenLabel says "Access token *"
 // in the language the app shows under cx.
-func SiteTokenLabel(cx *core.Scope) string { return For(cx).SiteTokenLabel() }
+func SiteTokenLabel(cx *core.Scope) string { return textFor(cx, textSiteTokenLabel) }
 
 // SiteTokenLabel is the package's SiteTokenLabel in the language of msgs.
 func (msgs Messages) SiteTokenLabel() string { return msgs.text(textSiteTokenLabel) }
 
 // SiteTokenPlaceholder says "ol_live_..."
 // in the language the app shows under cx.
-func SiteTokenPlaceholder(cx *core.Scope) string { return For(cx).SiteTokenPlaceholder() }
+func SiteTokenPlaceholder(cx *core.Scope) string { return textFor(cx, textSiteTokenPlaceholder) }
 
 // SiteTokenPlaceholder is the package's SiteTokenPlaceholder in the language of msgs.
 func (msgs Messages) SiteTokenPlaceholder() string { return msgs.text(textSiteTokenPlaceholder) }
 
-// SiteUserLabel says "Username (optional)"
+// SiteTokenNote says "A token that expires has to be replaced here by hand; the app cannot sign in again with it."
 // in the language the app shows under cx.
-func SiteUserLabel(cx *core.Scope) string { return For(cx).SiteUserLabel() }
+func SiteTokenNote(cx *core.Scope) string { return textFor(cx, textSiteTokenNote) }
+
+// SiteTokenNote is the package's SiteTokenNote in the language of msgs.
+func (msgs Messages) SiteTokenNote() string { return msgs.text(textSiteTokenNote) }
+
+// SiteUserLabel says "Username *"
+// in the language the app shows under cx.
+func SiteUserLabel(cx *core.Scope) string { return textFor(cx, textSiteUserLabel) }
 
 // SiteUserLabel is the package's SiteUserLabel in the language of msgs.
 func (msgs Messages) SiteUserLabel() string { return msgs.text(textSiteUserLabel) }
 
-// SiteUserPlaceholder says "Used to sign in and get a token"
+// SiteUserPlaceholder says "OpenList account"
 // in the language the app shows under cx.
-func SiteUserPlaceholder(cx *core.Scope) string { return For(cx).SiteUserPlaceholder() }
+func SiteUserPlaceholder(cx *core.Scope) string { return textFor(cx, textSiteUserPlaceholder) }
 
 // SiteUserPlaceholder is the package's SiteUserPlaceholder in the language of msgs.
 func (msgs Messages) SiteUserPlaceholder() string { return msgs.text(textSiteUserPlaceholder) }
 
-// SitePassLabel says "Password"
+// SitePassLabel says "Password *"
 // in the language the app shows under cx.
-func SitePassLabel(cx *core.Scope) string { return For(cx).SitePassLabel() }
+func SitePassLabel(cx *core.Scope) string { return textFor(cx, textSitePassLabel) }
 
 // SitePassLabel is the package's SitePassLabel in the language of msgs.
 func (msgs Messages) SitePassLabel() string { return msgs.text(textSitePassLabel) }
 
+// SiteAccountRequired says "Enter the username and password"
+// in the language the app shows under cx.
+func SiteAccountRequired(cx *core.Scope) string { return textFor(cx, textSiteAccountRequired) }
+
+// SiteAccountRequired is the package's SiteAccountRequired in the language of msgs.
+func (msgs Messages) SiteAccountRequired() string { return msgs.text(textSiteAccountRequired) }
+
+// SiteTokenRequired says "Enter the access token"
+// in the language the app shows under cx.
+func SiteTokenRequired(cx *core.Scope) string { return textFor(cx, textSiteTokenRequired) }
+
+// SiteTokenRequired is the package's SiteTokenRequired in the language of msgs.
+func (msgs Messages) SiteTokenRequired() string { return msgs.text(textSiteTokenRequired) }
+
+// SiteAccountNote says "The login is kept in the system's secure store, or until the app closes where there is none. When it expires the app signs in again, so you need not type the password; Sign out deletes it."
+// in the language the app shows under cx.
+func SiteAccountNote(cx *core.Scope) string { return textFor(cx, textSiteAccountNote) }
+
+// SiteAccountNote is the package's SiteAccountNote in the language of msgs.
+func (msgs Messages) SiteAccountNote() string { return msgs.text(textSiteAccountNote) }
+
+// SiteAccountNoteWeb says "The web app keeps the login for this session only; reloading the page signs you out."
+// in the language the app shows under cx.
+func SiteAccountNoteWeb(cx *core.Scope) string { return textFor(cx, textSiteAccountNoteWeb) }
+
+// SiteAccountNoteWeb is the package's SiteAccountNoteWeb in the language of msgs.
+func (msgs Messages) SiteAccountNoteWeb() string { return msgs.text(textSiteAccountNoteWeb) }
+
 // SaveAndConnect says "Save and connect"
 // in the language the app shows under cx.
-func SaveAndConnect(cx *core.Scope) string { return For(cx).SaveAndConnect() }
+func SaveAndConnect(cx *core.Scope) string { return textFor(cx, textSaveAndConnect) }
 
 // SaveAndConnect is the package's SaveAndConnect in the language of msgs.
 func (msgs Messages) SaveAndConnect() string { return msgs.text(textSaveAndConnect) }
@@ -3491,9 +3734,30 @@ func (msgs Messages) SignInFailed(message string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.SignInFailed(message))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].SignInFailed; f != nil {
-			return f(message)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "signInFailed", message); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].SignInFailed; f != nil {
+					return f(message)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "signInFailed", message); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].SignInFailed; f != nil {
+					return f(message)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3506,231 +3770,231 @@ func (msgs Messages) SignInFailed(message string) string {
 
 // Cancel says "Cancel"
 // in the language the app shows under cx.
-func Cancel(cx *core.Scope) string { return For(cx).Cancel() }
+func Cancel(cx *core.Scope) string { return textFor(cx, textCancel) }
 
 // Cancel is the package's Cancel in the language of msgs.
 func (msgs Messages) Cancel() string { return msgs.text(textCancel) }
 
 // SiteCurrentTag says "Current"
 // in the language the app shows under cx.
-func SiteCurrentTag(cx *core.Scope) string { return For(cx).SiteCurrentTag() }
+func SiteCurrentTag(cx *core.Scope) string { return textFor(cx, textSiteCurrentTag) }
 
 // SiteCurrentTag is the package's SiteCurrentTag in the language of msgs.
 func (msgs Messages) SiteCurrentTag() string { return msgs.text(textSiteCurrentTag) }
 
 // QuickAddTitle says "New or upload"
 // in the language the app shows under cx.
-func QuickAddTitle(cx *core.Scope) string { return For(cx).QuickAddTitle() }
+func QuickAddTitle(cx *core.Scope) string { return textFor(cx, textQuickAddTitle) }
 
 // QuickAddTitle is the package's QuickAddTitle in the language of msgs.
 func (msgs Messages) QuickAddTitle() string { return msgs.text(textQuickAddTitle) }
 
 // MkdirTitle says "Create folder"
 // in the language the app shows under cx.
-func MkdirTitle(cx *core.Scope) string { return For(cx).MkdirTitle() }
+func MkdirTitle(cx *core.Scope) string { return textFor(cx, textMkdirTitle) }
 
 // MkdirTitle is the package's MkdirTitle in the language of msgs.
 func (msgs Messages) MkdirTitle() string { return msgs.text(textMkdirTitle) }
 
 // FolderNameLabel says "Folder name *"
 // in the language the app shows under cx.
-func FolderNameLabel(cx *core.Scope) string { return For(cx).FolderNameLabel() }
+func FolderNameLabel(cx *core.Scope) string { return textFor(cx, textFolderNameLabel) }
 
 // FolderNameLabel is the package's FolderNameLabel in the language of msgs.
 func (msgs Messages) FolderNameLabel() string { return msgs.text(textFolderNameLabel) }
 
 // FolderNamePlaceholder says "For example: Archive"
 // in the language the app shows under cx.
-func FolderNamePlaceholder(cx *core.Scope) string { return For(cx).FolderNamePlaceholder() }
+func FolderNamePlaceholder(cx *core.Scope) string { return textFor(cx, textFolderNamePlaceholder) }
 
 // FolderNamePlaceholder is the package's FolderNamePlaceholder in the language of msgs.
 func (msgs Messages) FolderNamePlaceholder() string { return msgs.text(textFolderNamePlaceholder) }
 
-// FolderNameError says "Enter a folder name"
+// FolderNameError says "Enter a folder name without / or \\"
 // in the language the app shows under cx.
-func FolderNameError(cx *core.Scope) string { return For(cx).FolderNameError() }
+func FolderNameError(cx *core.Scope) string { return textFor(cx, textFolderNameError) }
 
 // FolderNameError is the package's FolderNameError in the language of msgs.
 func (msgs Messages) FolderNameError() string { return msgs.text(textFolderNameError) }
 
 // Create says "Create"
 // in the language the app shows under cx.
-func Create(cx *core.Scope) string { return For(cx).Create() }
+func Create(cx *core.Scope) string { return textFor(cx, textCreate) }
 
 // Create is the package's Create in the language of msgs.
 func (msgs Messages) Create() string { return msgs.text(textCreate) }
 
 // NewFileTitle says "Create file"
 // in the language the app shows under cx.
-func NewFileTitle(cx *core.Scope) string { return For(cx).NewFileTitle() }
+func NewFileTitle(cx *core.Scope) string { return textFor(cx, textNewFileTitle) }
 
 // NewFileTitle is the package's NewFileTitle in the language of msgs.
 func (msgs Messages) NewFileTitle() string { return msgs.text(textNewFileTitle) }
 
 // FileNameLabel says "File name *"
 // in the language the app shows under cx.
-func FileNameLabel(cx *core.Scope) string { return For(cx).FileNameLabel() }
+func FileNameLabel(cx *core.Scope) string { return textFor(cx, textFileNameLabel) }
 
 // FileNameLabel is the package's FileNameLabel in the language of msgs.
 func (msgs Messages) FileNameLabel() string { return msgs.text(textFileNameLabel) }
 
 // FileNamePlaceholder says "For example: notes.md or config.txt"
 // in the language the app shows under cx.
-func FileNamePlaceholder(cx *core.Scope) string { return For(cx).FileNamePlaceholder() }
+func FileNamePlaceholder(cx *core.Scope) string { return textFor(cx, textFileNamePlaceholder) }
 
 // FileNamePlaceholder is the package's FileNamePlaceholder in the language of msgs.
 func (msgs Messages) FileNamePlaceholder() string { return msgs.text(textFileNamePlaceholder) }
 
-// FileNameError says "Enter a file name"
+// FileNameError says "Enter a file name without / or \\"
 // in the language the app shows under cx.
-func FileNameError(cx *core.Scope) string { return For(cx).FileNameError() }
+func FileNameError(cx *core.Scope) string { return textFor(cx, textFileNameError) }
 
 // FileNameError is the package's FileNameError in the language of msgs.
 func (msgs Messages) FileNameError() string { return msgs.text(textFileNameError) }
 
 // FileBodyLabel says "Initial content (optional)"
 // in the language the app shows under cx.
-func FileBodyLabel(cx *core.Scope) string { return For(cx).FileBodyLabel() }
+func FileBodyLabel(cx *core.Scope) string { return textFor(cx, textFileBodyLabel) }
 
 // FileBodyLabel is the package's FileBodyLabel in the language of msgs.
 func (msgs Messages) FileBodyLabel() string { return msgs.text(textFileBodyLabel) }
 
 // FileBodyPlaceholder says "Type text or Markdown..."
 // in the language the app shows under cx.
-func FileBodyPlaceholder(cx *core.Scope) string { return For(cx).FileBodyPlaceholder() }
+func FileBodyPlaceholder(cx *core.Scope) string { return textFor(cx, textFileBodyPlaceholder) }
 
 // FileBodyPlaceholder is the package's FileBodyPlaceholder in the language of msgs.
 func (msgs Messages) FileBodyPlaceholder() string { return msgs.text(textFileBodyPlaceholder) }
 
 // CreateFile says "Create file"
 // in the language the app shows under cx.
-func CreateFile(cx *core.Scope) string { return For(cx).CreateFile() }
+func CreateFile(cx *core.Scope) string { return textFor(cx, textCreateFile) }
 
 // CreateFile is the package's CreateFile in the language of msgs.
 func (msgs Messages) CreateFile() string { return msgs.text(textCreateFile) }
 
 // UploadTitle says "Upload files"
 // in the language the app shows under cx.
-func UploadTitle(cx *core.Scope) string { return For(cx).UploadTitle() }
+func UploadTitle(cx *core.Scope) string { return textFor(cx, textUploadTitle) }
 
 // UploadTitle is the package's UploadTitle in the language of msgs.
 func (msgs Messages) UploadTitle() string { return msgs.text(textUploadTitle) }
 
 // UploadHint says "Choose files on this device to add them to the upload queue of this folder."
 // in the language the app shows under cx.
-func UploadHint(cx *core.Scope) string { return For(cx).UploadHint() }
+func UploadHint(cx *core.Scope) string { return textFor(cx, textUploadHint) }
 
 // UploadHint is the package's UploadHint in the language of msgs.
 func (msgs Messages) UploadHint() string { return msgs.text(textUploadHint) }
 
 // PickFromDevice says "Choose from this device"
 // in the language the app shows under cx.
-func PickFromDevice(cx *core.Scope) string { return For(cx).PickFromDevice() }
+func PickFromDevice(cx *core.Scope) string { return textFor(cx, textPickFromDevice) }
 
 // PickFromDevice is the package's PickFromDevice in the language of msgs.
 func (msgs Messages) PickFromDevice() string { return msgs.text(textPickFromDevice) }
 
 // OfflineTitle says "Add offline download task"
 // in the language the app shows under cx.
-func OfflineTitle(cx *core.Scope) string { return For(cx).OfflineTitle() }
+func OfflineTitle(cx *core.Scope) string { return textFor(cx, textOfflineTitle) }
 
 // OfflineTitle is the package's OfflineTitle in the language of msgs.
 func (msgs Messages) OfflineTitle() string { return msgs.text(textOfflineTitle) }
 
 // OfflineUrlLabel says "Download links (HTTP / Magnet / ED2K), one per line *"
 // in the language the app shows under cx.
-func OfflineUrlLabel(cx *core.Scope) string { return For(cx).OfflineUrlLabel() }
+func OfflineUrlLabel(cx *core.Scope) string { return textFor(cx, textOfflineUrlLabel) }
 
 // OfflineUrlLabel is the package's OfflineUrlLabel in the language of msgs.
 func (msgs Messages) OfflineUrlLabel() string { return msgs.text(textOfflineUrlLabel) }
 
 // OfflineUrlPlaceholder says "https://example.com/archive.tar.gz or magnet:?xt=urn:btih:..."
 // in the language the app shows under cx.
-func OfflineUrlPlaceholder(cx *core.Scope) string { return For(cx).OfflineUrlPlaceholder() }
+func OfflineUrlPlaceholder(cx *core.Scope) string { return textFor(cx, textOfflineUrlPlaceholder) }
 
 // OfflineUrlPlaceholder is the package's OfflineUrlPlaceholder in the language of msgs.
 func (msgs Messages) OfflineUrlPlaceholder() string { return msgs.text(textOfflineUrlPlaceholder) }
 
 // OfflineUrlError says "Enter a valid download link"
 // in the language the app shows under cx.
-func OfflineUrlError(cx *core.Scope) string { return For(cx).OfflineUrlError() }
+func OfflineUrlError(cx *core.Scope) string { return textFor(cx, textOfflineUrlError) }
 
 // OfflineUrlError is the package's OfflineUrlError in the language of msgs.
 func (msgs Messages) OfflineUrlError() string { return msgs.text(textOfflineUrlError) }
 
 // OfflineToolLabel says "Downloader"
 // in the language the app shows under cx.
-func OfflineToolLabel(cx *core.Scope) string { return For(cx).OfflineToolLabel() }
+func OfflineToolLabel(cx *core.Scope) string { return textFor(cx, textOfflineToolLabel) }
 
 // OfflineToolLabel is the package's OfflineToolLabel in the language of msgs.
 func (msgs Messages) OfflineToolLabel() string { return msgs.text(textOfflineToolLabel) }
 
 // OfflineToolsNone says "The server offers no offline downloader"
 // in the language the app shows under cx.
-func OfflineToolsNone(cx *core.Scope) string { return For(cx).OfflineToolsNone() }
+func OfflineToolsNone(cx *core.Scope) string { return textFor(cx, textOfflineToolsNone) }
 
 // OfflineToolsNone is the package's OfflineToolsNone in the language of msgs.
 func (msgs Messages) OfflineToolsNone() string { return msgs.text(textOfflineToolsNone) }
 
 // SaveDirLabel says "Save folder"
 // in the language the app shows under cx.
-func SaveDirLabel(cx *core.Scope) string { return For(cx).SaveDirLabel() }
+func SaveDirLabel(cx *core.Scope) string { return textFor(cx, textSaveDirLabel) }
 
 // SaveDirLabel is the package's SaveDirLabel in the language of msgs.
 func (msgs Messages) SaveDirLabel() string { return msgs.text(textSaveDirLabel) }
 
 // Change says "Change"
 // in the language the app shows under cx.
-func Change(cx *core.Scope) string { return For(cx).Change() }
+func Change(cx *core.Scope) string { return textFor(cx, textChange) }
 
 // Change is the package's Change in the language of msgs.
 func (msgs Messages) Change() string { return msgs.text(textChange) }
 
 // RecentDirsLabel says "Recently used folders"
 // in the language the app shows under cx.
-func RecentDirsLabel(cx *core.Scope) string { return For(cx).RecentDirsLabel() }
+func RecentDirsLabel(cx *core.Scope) string { return textFor(cx, textRecentDirsLabel) }
 
 // RecentDirsLabel is the package's RecentDirsLabel in the language of msgs.
 func (msgs Messages) RecentDirsLabel() string { return msgs.text(textRecentDirsLabel) }
 
 // AddTask says "Add task"
 // in the language the app shows under cx.
-func AddTask(cx *core.Scope) string { return For(cx).AddTask() }
+func AddTask(cx *core.Scope) string { return textFor(cx, textAddTask) }
 
 // AddTask is the package's AddTask in the language of msgs.
 func (msgs Messages) AddTask() string { return msgs.text(textAddTask) }
 
 // DirPickerOffline says "Choose offline download folder"
 // in the language the app shows under cx.
-func DirPickerOffline(cx *core.Scope) string { return For(cx).DirPickerOffline() }
+func DirPickerOffline(cx *core.Scope) string { return textFor(cx, textDirPickerOffline) }
 
 // DirPickerOffline is the package's DirPickerOffline in the language of msgs.
 func (msgs Messages) DirPickerOffline() string { return msgs.text(textDirPickerOffline) }
 
 // DirPickerFiles says "Set Files page folder"
 // in the language the app shows under cx.
-func DirPickerFiles(cx *core.Scope) string { return For(cx).DirPickerFiles() }
+func DirPickerFiles(cx *core.Scope) string { return textFor(cx, textDirPickerFiles) }
 
 // DirPickerFiles is the package's DirPickerFiles in the language of msgs.
 func (msgs Messages) DirPickerFiles() string { return msgs.text(textDirPickerFiles) }
 
 // DirPickerDefaultOffline says "Set offline download folder"
 // in the language the app shows under cx.
-func DirPickerDefaultOffline(cx *core.Scope) string { return For(cx).DirPickerDefaultOffline() }
+func DirPickerDefaultOffline(cx *core.Scope) string { return textFor(cx, textDirPickerDefaultOffline) }
 
 // DirPickerDefaultOffline is the package's DirPickerDefaultOffline in the language of msgs.
 func (msgs Messages) DirPickerDefaultOffline() string { return msgs.text(textDirPickerDefaultOffline) }
 
 // DirUp says "Back to parent folder"
 // in the language the app shows under cx.
-func DirUp(cx *core.Scope) string { return For(cx).DirUp() }
+func DirUp(cx *core.Scope) string { return textFor(cx, textDirUp) }
 
 // DirUp is the package's DirUp in the language of msgs.
 func (msgs Messages) DirUp() string { return msgs.text(textDirUp) }
 
 // DirEmpty says "No subfolders here"
 // in the language the app shows under cx.
-func DirEmpty(cx *core.Scope) string { return For(cx).DirEmpty() }
+func DirEmpty(cx *core.Scope) string { return textFor(cx, textDirEmpty) }
 
 // DirEmpty is the package's DirEmpty in the language of msgs.
 func (msgs Messages) DirEmpty() string { return msgs.text(textDirEmpty) }
@@ -3744,9 +4008,30 @@ func (msgs Messages) DirChosen(path string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.DirChosen(path))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].DirChosen; f != nil {
-			return f(path)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "dirChosen", path); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].DirChosen; f != nil {
+					return f(path)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "dirChosen", path); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].DirChosen; f != nil {
+					return f(path)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3759,21 +4044,21 @@ func (msgs Messages) DirChosen(path string) string {
 
 // DirNeedStorage says "Open a storage or folder first"
 // in the language the app shows under cx.
-func DirNeedStorage(cx *core.Scope) string { return For(cx).DirNeedStorage() }
+func DirNeedStorage(cx *core.Scope) string { return textFor(cx, textDirNeedStorage) }
 
 // DirNeedStorage is the package's DirNeedStorage in the language of msgs.
 func (msgs Messages) DirNeedStorage() string { return msgs.text(textDirNeedStorage) }
 
 // DirSelectThis says "Select this folder"
 // in the language the app shows under cx.
-func DirSelectThis(cx *core.Scope) string { return For(cx).DirSelectThis() }
+func DirSelectThis(cx *core.Scope) string { return textFor(cx, textDirSelectThis) }
 
 // DirSelectThis is the package's DirSelectThis in the language of msgs.
 func (msgs Messages) DirSelectThis() string { return msgs.text(textDirSelectThis) }
 
 // Back says "Back"
 // in the language the app shows under cx.
-func Back(cx *core.Scope) string { return For(cx).Back() }
+func Back(cx *core.Scope) string { return textFor(cx, textBack) }
 
 // Back is the package's Back in the language of msgs.
 func (msgs Messages) Back() string { return msgs.text(textBack) }
@@ -3787,9 +4072,30 @@ func (msgs Messages) MoveTitle(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.MoveTitle(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].MoveTitle; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "moveTitle", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].MoveTitle; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "moveTitle", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].MoveTitle; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3820,14 +4126,14 @@ func (msgs Messages) MoveTitle(count int) string {
 
 // MoveHere says "Move here"
 // in the language the app shows under cx.
-func MoveHere(cx *core.Scope) string { return For(cx).MoveHere() }
+func MoveHere(cx *core.Scope) string { return textFor(cx, textMoveHere) }
 
 // MoveHere is the package's MoveHere in the language of msgs.
 func (msgs Messages) MoveHere() string { return msgs.text(textMoveHere) }
 
 // MoveAlready says "Already in this folder"
 // in the language the app shows under cx.
-func MoveAlready(cx *core.Scope) string { return For(cx).MoveAlready() }
+func MoveAlready(cx *core.Scope) string { return textFor(cx, textMoveAlready) }
 
 // MoveAlready is the package's MoveAlready in the language of msgs.
 func (msgs Messages) MoveAlready() string { return msgs.text(textMoveAlready) }
@@ -3841,9 +4147,30 @@ func (msgs Messages) MoveTarget(path string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.MoveTarget(path))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].MoveTarget; f != nil {
-			return f(path)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "moveTarget", path); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].MoveTarget; f != nil {
+					return f(path)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "moveTarget", path); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].MoveTarget; f != nil {
+					return f(path)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3856,14 +4183,14 @@ func (msgs Messages) MoveTarget(path string) string {
 
 // CurrentTag says "Current"
 // in the language the app shows under cx.
-func CurrentTag(cx *core.Scope) string { return For(cx).CurrentTag() }
+func CurrentTag(cx *core.Scope) string { return textFor(cx, textCurrentTag) }
 
 // CurrentTag is the package's CurrentTag in the language of msgs.
 func (msgs Messages) CurrentTag() string { return msgs.text(textCurrentTag) }
 
 // DeleteTitle says "Confirm delete"
 // in the language the app shows under cx.
-func DeleteTitle(cx *core.Scope) string { return For(cx).DeleteTitle() }
+func DeleteTitle(cx *core.Scope) string { return textFor(cx, textDeleteTitle) }
 
 // DeleteTitle is the package's DeleteTitle in the language of msgs.
 func (msgs Messages) DeleteTitle() string { return msgs.text(textDeleteTitle) }
@@ -3877,9 +4204,30 @@ func (msgs Messages) DeleteBody(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.DeleteBody(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].DeleteBody; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "deleteBody", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].DeleteBody; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "deleteBody", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].DeleteBody; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3892,7 +4240,7 @@ func (msgs Messages) DeleteBody(name string) string {
 
 // DeleteBatchTitle says "Confirm batch delete"
 // in the language the app shows under cx.
-func DeleteBatchTitle(cx *core.Scope) string { return For(cx).DeleteBatchTitle() }
+func DeleteBatchTitle(cx *core.Scope) string { return textFor(cx, textDeleteBatchTitle) }
 
 // DeleteBatchTitle is the package's DeleteBatchTitle in the language of msgs.
 func (msgs Messages) DeleteBatchTitle() string { return msgs.text(textDeleteBatchTitle) }
@@ -3906,9 +4254,30 @@ func (msgs Messages) DeleteBatchBody(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.DeleteBatchBody(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].DeleteBatchBody; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "deleteBatchBody", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].DeleteBatchBody; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "deleteBatchBody", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].DeleteBatchBody; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -3939,280 +4308,280 @@ func (msgs Messages) DeleteBatchBody(count int) string {
 
 // ConfirmDelete says "Delete"
 // in the language the app shows under cx.
-func ConfirmDelete(cx *core.Scope) string { return For(cx).ConfirmDelete() }
+func ConfirmDelete(cx *core.Scope) string { return textFor(cx, textConfirmDelete) }
 
 // ConfirmDelete is the package's ConfirmDelete in the language of msgs.
 func (msgs Messages) ConfirmDelete() string { return msgs.text(textConfirmDelete) }
 
 // RenameTitle says "Rename"
 // in the language the app shows under cx.
-func RenameTitle(cx *core.Scope) string { return For(cx).RenameTitle() }
+func RenameTitle(cx *core.Scope) string { return textFor(cx, textRenameTitle) }
 
 // RenameTitle is the package's RenameTitle in the language of msgs.
 func (msgs Messages) RenameTitle() string { return msgs.text(textRenameTitle) }
 
 // RenameLabel says "New name *"
 // in the language the app shows under cx.
-func RenameLabel(cx *core.Scope) string { return For(cx).RenameLabel() }
+func RenameLabel(cx *core.Scope) string { return textFor(cx, textRenameLabel) }
 
 // RenameLabel is the package's RenameLabel in the language of msgs.
 func (msgs Messages) RenameLabel() string { return msgs.text(textRenameLabel) }
 
-// RenameError says "Enter a name"
+// RenameError says "Enter a name without / or \\"
 // in the language the app shows under cx.
-func RenameError(cx *core.Scope) string { return For(cx).RenameError() }
+func RenameError(cx *core.Scope) string { return textFor(cx, textRenameError) }
 
 // RenameError is the package's RenameError in the language of msgs.
 func (msgs Messages) RenameError() string { return msgs.text(textRenameError) }
 
 // ConfirmRename says "Save"
 // in the language the app shows under cx.
-func ConfirmRename(cx *core.Scope) string { return For(cx).ConfirmRename() }
+func ConfirmRename(cx *core.Scope) string { return textFor(cx, textConfirmRename) }
 
 // ConfirmRename is the package's ConfirmRename in the language of msgs.
 func (msgs Messages) ConfirmRename() string { return msgs.text(textConfirmRename) }
 
 // LocalDirTitle says "Download folder on this device"
 // in the language the app shows under cx.
-func LocalDirTitle(cx *core.Scope) string { return For(cx).LocalDirTitle() }
+func LocalDirTitle(cx *core.Scope) string { return textFor(cx, textLocalDirTitle) }
 
 // LocalDirTitle is the package's LocalDirTitle in the language of msgs.
 func (msgs Messages) LocalDirTitle() string { return msgs.text(textLocalDirTitle) }
 
 // LocalDirLabel says "Folder *"
 // in the language the app shows under cx.
-func LocalDirLabel(cx *core.Scope) string { return For(cx).LocalDirLabel() }
+func LocalDirLabel(cx *core.Scope) string { return textFor(cx, textLocalDirLabel) }
 
 // LocalDirLabel is the package's LocalDirLabel in the language of msgs.
 func (msgs Messages) LocalDirLabel() string { return msgs.text(textLocalDirLabel) }
 
 // LocalDirError says "Enter a valid folder path"
 // in the language the app shows under cx.
-func LocalDirError(cx *core.Scope) string { return For(cx).LocalDirError() }
+func LocalDirError(cx *core.Scope) string { return textFor(cx, textLocalDirError) }
 
 // LocalDirError is the package's LocalDirError in the language of msgs.
 func (msgs Messages) LocalDirError() string { return msgs.text(textLocalDirError) }
 
 // LocalDirChoose says "Choose with the system dialog"
 // in the language the app shows under cx.
-func LocalDirChoose(cx *core.Scope) string { return For(cx).LocalDirChoose() }
+func LocalDirChoose(cx *core.Scope) string { return textFor(cx, textLocalDirChoose) }
 
 // LocalDirChoose is the package's LocalDirChoose in the language of msgs.
 func (msgs Messages) LocalDirChoose() string { return msgs.text(textLocalDirChoose) }
 
 // SaveSettings says "Save"
 // in the language the app shows under cx.
-func SaveSettings(cx *core.Scope) string { return For(cx).SaveSettings() }
+func SaveSettings(cx *core.Scope) string { return textFor(cx, textSaveSettings) }
 
 // SaveSettings is the package's SaveSettings in the language of msgs.
 func (msgs Messages) SaveSettings() string { return msgs.text(textSaveSettings) }
 
 // TransfersTitle says "Transfers"
 // in the language the app shows under cx.
-func TransfersTitle(cx *core.Scope) string { return For(cx).TransfersTitle() }
+func TransfersTitle(cx *core.Scope) string { return textFor(cx, textTransfersTitle) }
 
 // TransfersTitle is the package's TransfersTitle in the language of msgs.
 func (msgs Messages) TransfersTitle() string { return msgs.text(textTransfersTitle) }
 
 // ClearDone says "Clear finished"
 // in the language the app shows under cx.
-func ClearDone(cx *core.Scope) string { return For(cx).ClearDone() }
+func ClearDone(cx *core.Scope) string { return textFor(cx, textClearDone) }
 
 // ClearDone is the package's ClearDone in the language of msgs.
 func (msgs Messages) ClearDone() string { return msgs.text(textClearDone) }
 
 // FilterLabel says "Filter transfers"
 // in the language the app shows under cx.
-func FilterLabel(cx *core.Scope) string { return For(cx).FilterLabel() }
+func FilterLabel(cx *core.Scope) string { return textFor(cx, textFilterLabel) }
 
 // FilterLabel is the package's FilterLabel in the language of msgs.
 func (msgs Messages) FilterLabel() string { return msgs.text(textFilterLabel) }
 
 // FilterAll says "All"
 // in the language the app shows under cx.
-func FilterAll(cx *core.Scope) string { return For(cx).FilterAll() }
+func FilterAll(cx *core.Scope) string { return textFor(cx, textFilterAll) }
 
 // FilterAll is the package's FilterAll in the language of msgs.
 func (msgs Messages) FilterAll() string { return msgs.text(textFilterAll) }
 
 // FilterActive says "Active"
 // in the language the app shows under cx.
-func FilterActive(cx *core.Scope) string { return For(cx).FilterActive() }
+func FilterActive(cx *core.Scope) string { return textFor(cx, textFilterActive) }
 
 // FilterActive is the package's FilterActive in the language of msgs.
 func (msgs Messages) FilterActive() string { return msgs.text(textFilterActive) }
 
 // FilterDone says "Done"
 // in the language the app shows under cx.
-func FilterDone(cx *core.Scope) string { return For(cx).FilterDone() }
+func FilterDone(cx *core.Scope) string { return textFor(cx, textFilterDone) }
 
 // FilterDone is the package's FilterDone in the language of msgs.
 func (msgs Messages) FilterDone() string { return msgs.text(textFilterDone) }
 
 // FilterFailed says "Failed"
 // in the language the app shows under cx.
-func FilterFailed(cx *core.Scope) string { return For(cx).FilterFailed() }
+func FilterFailed(cx *core.Scope) string { return textFor(cx, textFilterFailed) }
 
 // FilterFailed is the package's FilterFailed in the language of msgs.
 func (msgs Messages) FilterFailed() string { return msgs.text(textFilterFailed) }
 
 // TransfersEmptyTitle says "No transfers yet"
 // in the language the app shows under cx.
-func TransfersEmptyTitle(cx *core.Scope) string { return For(cx).TransfersEmptyTitle() }
+func TransfersEmptyTitle(cx *core.Scope) string { return textFor(cx, textTransfersEmptyTitle) }
 
 // TransfersEmptyTitle is the package's TransfersEmptyTitle in the language of msgs.
 func (msgs Messages) TransfersEmptyTitle() string { return msgs.text(textTransfersEmptyTitle) }
 
 // TransfersEmptyDesc says "Download or upload files from the file list to add them to the queue"
 // in the language the app shows under cx.
-func TransfersEmptyDesc(cx *core.Scope) string { return For(cx).TransfersEmptyDesc() }
+func TransfersEmptyDesc(cx *core.Scope) string { return textFor(cx, textTransfersEmptyDesc) }
 
 // TransfersEmptyDesc is the package's TransfersEmptyDesc in the language of msgs.
 func (msgs Messages) TransfersEmptyDesc() string { return msgs.text(textTransfersEmptyDesc) }
 
 // DirUploadTag says "Upload"
 // in the language the app shows under cx.
-func DirUploadTag(cx *core.Scope) string { return For(cx).DirUploadTag() }
+func DirUploadTag(cx *core.Scope) string { return textFor(cx, textDirUploadTag) }
 
 // DirUploadTag is the package's DirUploadTag in the language of msgs.
 func (msgs Messages) DirUploadTag() string { return msgs.text(textDirUploadTag) }
 
 // DirDownloadTag says "Download"
 // in the language the app shows under cx.
-func DirDownloadTag(cx *core.Scope) string { return For(cx).DirDownloadTag() }
+func DirDownloadTag(cx *core.Scope) string { return textFor(cx, textDirDownloadTag) }
 
 // DirDownloadTag is the package's DirDownloadTag in the language of msgs.
 func (msgs Messages) DirDownloadTag() string { return msgs.text(textDirDownloadTag) }
 
 // UploadFailedTag says "Upload failed"
 // in the language the app shows under cx.
-func UploadFailedTag(cx *core.Scope) string { return For(cx).UploadFailedTag() }
+func UploadFailedTag(cx *core.Scope) string { return textFor(cx, textUploadFailedTag) }
 
 // UploadFailedTag is the package's UploadFailedTag in the language of msgs.
 func (msgs Messages) UploadFailedTag() string { return msgs.text(textUploadFailedTag) }
 
 // DownloadFailedTag says "Download failed"
 // in the language the app shows under cx.
-func DownloadFailedTag(cx *core.Scope) string { return For(cx).DownloadFailedTag() }
+func DownloadFailedTag(cx *core.Scope) string { return textFor(cx, textDownloadFailedTag) }
 
 // DownloadFailedTag is the package's DownloadFailedTag in the language of msgs.
 func (msgs Messages) DownloadFailedTag() string { return msgs.text(textDownloadFailedTag) }
 
 // StatusDone says "Done"
 // in the language the app shows under cx.
-func StatusDone(cx *core.Scope) string { return For(cx).StatusDone() }
+func StatusDone(cx *core.Scope) string { return textFor(cx, textStatusDone) }
 
 // StatusDone is the package's StatusDone in the language of msgs.
 func (msgs Messages) StatusDone() string { return msgs.text(textStatusDone) }
 
 // StatusPaused says "Paused"
 // in the language the app shows under cx.
-func StatusPaused(cx *core.Scope) string { return For(cx).StatusPaused() }
+func StatusPaused(cx *core.Scope) string { return textFor(cx, textStatusPaused) }
 
 // StatusPaused is the package's StatusPaused in the language of msgs.
 func (msgs Messages) StatusPaused() string { return msgs.text(textStatusPaused) }
 
 // StatusFailed says "Failed"
 // in the language the app shows under cx.
-func StatusFailed(cx *core.Scope) string { return For(cx).StatusFailed() }
+func StatusFailed(cx *core.Scope) string { return textFor(cx, textStatusFailed) }
 
 // StatusFailed is the package's StatusFailed in the language of msgs.
 func (msgs Messages) StatusFailed() string { return msgs.text(textStatusFailed) }
 
 // StatusWaiting says "Waiting"
 // in the language the app shows under cx.
-func StatusWaiting(cx *core.Scope) string { return For(cx).StatusWaiting() }
+func StatusWaiting(cx *core.Scope) string { return textFor(cx, textStatusWaiting) }
 
 // StatusWaiting is the package's StatusWaiting in the language of msgs.
 func (msgs Messages) StatusWaiting() string { return msgs.text(textStatusWaiting) }
 
 // Pause says "Pause"
 // in the language the app shows under cx.
-func Pause(cx *core.Scope) string { return For(cx).Pause() }
+func Pause(cx *core.Scope) string { return textFor(cx, textPause) }
 
 // Pause is the package's Pause in the language of msgs.
 func (msgs Messages) Pause() string { return msgs.text(textPause) }
 
 // Resume says "Resume"
 // in the language the app shows under cx.
-func Resume(cx *core.Scope) string { return For(cx).Resume() }
+func Resume(cx *core.Scope) string { return textFor(cx, textResume) }
 
 // Resume is the package's Resume in the language of msgs.
 func (msgs Messages) Resume() string { return msgs.text(textResume) }
 
 // CancelTask says "Cancel"
 // in the language the app shows under cx.
-func CancelTask(cx *core.Scope) string { return For(cx).CancelTask() }
+func CancelTask(cx *core.Scope) string { return textFor(cx, textCancelTask) }
 
 // CancelTask is the package's CancelTask in the language of msgs.
 func (msgs Messages) CancelTask() string { return msgs.text(textCancelTask) }
 
 // RemoveRecord says "Remove record"
 // in the language the app shows under cx.
-func RemoveRecord(cx *core.Scope) string { return For(cx).RemoveRecord() }
+func RemoveRecord(cx *core.Scope) string { return textFor(cx, textRemoveRecord) }
 
 // RemoveRecord is the package's RemoveRecord in the language of msgs.
 func (msgs Messages) RemoveRecord() string { return msgs.text(textRemoveRecord) }
 
 // RemoveTask says "Remove"
 // in the language the app shows under cx.
-func RemoveTask(cx *core.Scope) string { return For(cx).RemoveTask() }
+func RemoveTask(cx *core.Scope) string { return textFor(cx, textRemoveTask) }
 
 // RemoveTask is the package's RemoveTask in the language of msgs.
 func (msgs Messages) RemoveTask() string { return msgs.text(textRemoveTask) }
 
 // SettingsTitle says "Sites and settings"
 // in the language the app shows under cx.
-func SettingsTitle(cx *core.Scope) string { return For(cx).SettingsTitle() }
+func SettingsTitle(cx *core.Scope) string { return textFor(cx, textSettingsTitle) }
 
 // SettingsTitle is the package's SettingsTitle in the language of msgs.
 func (msgs Messages) SettingsTitle() string { return msgs.text(textSettingsTitle) }
 
 // GroupSites says "Saved OpenList sites"
 // in the language the app shows under cx.
-func GroupSites(cx *core.Scope) string { return For(cx).GroupSites() }
+func GroupSites(cx *core.Scope) string { return textFor(cx, textGroupSites) }
 
 // GroupSites is the package's GroupSites in the language of msgs.
 func (msgs Messages) GroupSites() string { return msgs.text(textGroupSites) }
 
 // GroupAppearance says "Appearance and browsing"
 // in the language the app shows under cx.
-func GroupAppearance(cx *core.Scope) string { return For(cx).GroupAppearance() }
+func GroupAppearance(cx *core.Scope) string { return textFor(cx, textGroupAppearance) }
 
 // GroupAppearance is the package's GroupAppearance in the language of msgs.
 func (msgs Messages) GroupAppearance() string { return msgs.text(textGroupAppearance) }
 
 // GroupNotifications says "Notifications"
 // in the language the app shows under cx.
-func GroupNotifications(cx *core.Scope) string { return For(cx).GroupNotifications() }
+func GroupNotifications(cx *core.Scope) string { return textFor(cx, textGroupNotifications) }
 
 // GroupNotifications is the package's GroupNotifications in the language of msgs.
 func (msgs Messages) GroupNotifications() string { return msgs.text(textGroupNotifications) }
 
 // GroupPaths says "Folders and downloads"
 // in the language the app shows under cx.
-func GroupPaths(cx *core.Scope) string { return For(cx).GroupPaths() }
+func GroupPaths(cx *core.Scope) string { return textFor(cx, textGroupPaths) }
 
 // GroupPaths is the package's GroupPaths in the language of msgs.
 func (msgs Messages) GroupPaths() string { return msgs.text(textGroupPaths) }
 
 // GroupAbout says "Storage and about"
 // in the language the app shows under cx.
-func GroupAbout(cx *core.Scope) string { return For(cx).GroupAbout() }
+func GroupAbout(cx *core.Scope) string { return textFor(cx, textGroupAbout) }
 
 // GroupAbout is the package's GroupAbout in the language of msgs.
 func (msgs Messages) GroupAbout() string { return msgs.text(textGroupAbout) }
 
 // NotifyMaster says "Enable notifications"
 // in the language the app shows under cx.
-func NotifyMaster(cx *core.Scope) string { return For(cx).NotifyMaster() }
+func NotifyMaster(cx *core.Scope) string { return textFor(cx, textNotifyMaster) }
 
 // NotifyMaster is the package's NotifyMaster in the language of msgs.
 func (msgs Messages) NotifyMaster() string { return msgs.text(textNotifyMaster) }
 
 // NotifyMasterDesc says "Live progress in mobile notifications while transferring, and alerts when tasks succeed or fail; many alerts collapse into one"
 // in the language the app shows under cx.
-func NotifyMasterDesc(cx *core.Scope) string { return For(cx).NotifyMasterDesc() }
+func NotifyMasterDesc(cx *core.Scope) string { return textFor(cx, textNotifyMasterDesc) }
 
 // NotifyMasterDesc is the package's NotifyMasterDesc in the language of msgs.
 func (msgs Messages) NotifyMasterDesc() string { return msgs.text(textNotifyMasterDesc) }
@@ -4228,9 +4597,30 @@ func (msgs Messages) NotifyProgressDownloadTitle(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifyProgressDownloadTitle(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifyProgressDownloadTitle; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifyProgressDownloadTitle", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifyProgressDownloadTitle; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifyProgressDownloadTitle", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifyProgressDownloadTitle; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4252,9 +4642,30 @@ func (msgs Messages) NotifyProgressUploadTitle(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifyProgressUploadTitle(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifyProgressUploadTitle; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifyProgressUploadTitle", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifyProgressUploadTitle; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifyProgressUploadTitle", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifyProgressUploadTitle; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4276,9 +4687,30 @@ func (msgs Messages) NotifyProgressMultiTitle(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifyProgressMultiTitle(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifyProgressMultiTitle; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifyProgressMultiTitle", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifyProgressMultiTitle; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifyProgressMultiTitle", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifyProgressMultiTitle; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4316,9 +4748,30 @@ func (msgs Messages) NotifyProgressMultiBody(percent string, done string, total 
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifyProgressMultiBody(percent, done, total))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifyProgressMultiBody; f != nil {
-			return f(percent, done, total)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifyProgressMultiBody", percent, done, total); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifyProgressMultiBody; f != nil {
+					return f(percent, done, total)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifyProgressMultiBody", percent, done, total); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifyProgressMultiBody; f != nil {
+					return f(percent, done, total)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4340,9 +4793,30 @@ func (msgs Messages) NotifyItemDownloadDone(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifyItemDownloadDone(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifyItemDownloadDone; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifyItemDownloadDone", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifyItemDownloadDone; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifyItemDownloadDone", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifyItemDownloadDone; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4364,9 +4838,30 @@ func (msgs Messages) NotifyItemUploadDone(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifyItemUploadDone(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifyItemUploadDone; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifyItemUploadDone", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifyItemUploadDone; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifyItemUploadDone", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifyItemUploadDone; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4388,9 +4883,30 @@ func (msgs Messages) NotifyItemTransferFailed(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifyItemTransferFailed(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifyItemTransferFailed; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifyItemTransferFailed", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifyItemTransferFailed; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifyItemTransferFailed", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifyItemTransferFailed; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4412,9 +4928,30 @@ func (msgs Messages) NotifyItemOfflineDone(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifyItemOfflineDone(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifyItemOfflineDone; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifyItemOfflineDone", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifyItemOfflineDone; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifyItemOfflineDone", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifyItemOfflineDone; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4436,9 +4973,30 @@ func (msgs Messages) NotifyItemOfflineFailed(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifyItemOfflineFailed(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifyItemOfflineFailed; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifyItemOfflineFailed", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifyItemOfflineFailed; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifyItemOfflineFailed", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifyItemOfflineFailed; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4458,9 +5016,30 @@ func (msgs Messages) NotifySummaryDone(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifySummaryDone(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifySummaryDone; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifySummaryDone", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifySummaryDone; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifySummaryDone", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifySummaryDone; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4495,9 +5074,30 @@ func (msgs Messages) NotifySummaryFailed(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifySummaryFailed(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifySummaryFailed; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifySummaryFailed", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifySummaryFailed; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifySummaryFailed", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifySummaryFailed; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4534,9 +5134,30 @@ func (msgs Messages) NotifySummaryMixed(total int, ok string, fail string) strin
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.NotifySummaryMixed(total, ok, fail))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].NotifySummaryMixed; f != nil {
-			return f(total, ok, fail)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "notifySummaryMixed", total, ok, fail); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].NotifySummaryMixed; f != nil {
+					return f(total, ok, fail)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "notifySummaryMixed", total, ok, fail); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].NotifySummaryMixed; f != nil {
+					return f(total, ok, fail)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4574,7 +5195,9 @@ func (msgs Messages) NotifySummaryMixed(total int, ok string, fail string) strin
 
 // NotifySummaryCollapsedBody says "Too many alerts collapsed. Tap to open Transfers"
 // in the language the app shows under cx.
-func NotifySummaryCollapsedBody(cx *core.Scope) string { return For(cx).NotifySummaryCollapsedBody() }
+func NotifySummaryCollapsedBody(cx *core.Scope) string {
+	return textFor(cx, textNotifySummaryCollapsedBody)
+}
 
 // NotifySummaryCollapsedBody is the package's NotifySummaryCollapsedBody in the language of msgs.
 func (msgs Messages) NotifySummaryCollapsedBody() string {
@@ -4583,7 +5206,7 @@ func (msgs Messages) NotifySummaryCollapsedBody() string {
 
 // NotifyOpenTransfers says "Tap to open Transfers"
 // in the language the app shows under cx.
-func NotifyOpenTransfers(cx *core.Scope) string { return For(cx).NotifyOpenTransfers() }
+func NotifyOpenTransfers(cx *core.Scope) string { return textFor(cx, textNotifyOpenTransfers) }
 
 // NotifyOpenTransfers is the package's NotifyOpenTransfers in the language of msgs.
 func (msgs Messages) NotifyOpenTransfers() string { return msgs.text(textNotifyOpenTransfers) }
@@ -4597,9 +5220,30 @@ func (msgs Messages) SiteLatency(latency string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.SiteLatency(latency))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].SiteLatency; f != nil {
-			return f(latency)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "siteLatency", latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].SiteLatency; f != nil {
+					return f(latency)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "siteLatency", latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].SiteLatency; f != nil {
+					return f(latency)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4621,9 +5265,30 @@ func (msgs Messages) SiteLatencyLine(url string, latency string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.SiteLatencyLine(url, latency))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].SiteLatencyLine; f != nil {
-			return f(url, latency)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "siteLatencyLine", url, latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].SiteLatencyLine; f != nil {
+					return f(url, latency)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "siteLatencyLine", url, latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].SiteLatencyLine; f != nil {
+					return f(url, latency)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4636,35 +5301,35 @@ func (msgs Messages) SiteLatencyLine(url string, latency string) string {
 
 // SiteTimeout says "timed out"
 // in the language the app shows under cx.
-func SiteTimeout(cx *core.Scope) string { return For(cx).SiteTimeout() }
+func SiteTimeout(cx *core.Scope) string { return textFor(cx, textSiteTimeout) }
 
 // SiteTimeout is the package's SiteTimeout in the language of msgs.
 func (msgs Messages) SiteTimeout() string { return msgs.text(textSiteTimeout) }
 
 // SiteChecking says "checking"
 // in the language the app shows under cx.
-func SiteChecking(cx *core.Scope) string { return For(cx).SiteChecking() }
+func SiteChecking(cx *core.Scope) string { return textFor(cx, textSiteChecking) }
 
 // SiteChecking is the package's SiteChecking in the language of msgs.
 func (msgs Messages) SiteChecking() string { return msgs.text(textSiteChecking) }
 
 // TestSite says "Test"
 // in the language the app shows under cx.
-func TestSite(cx *core.Scope) string { return For(cx).TestSite() }
+func TestSite(cx *core.Scope) string { return textFor(cx, textTestSite) }
 
 // TestSite is the package's TestSite in the language of msgs.
 func (msgs Messages) TestSite() string { return msgs.text(textTestSite) }
 
 // SwitchSite says "Switch"
 // in the language the app shows under cx.
-func SwitchSite(cx *core.Scope) string { return For(cx).SwitchSite() }
+func SwitchSite(cx *core.Scope) string { return textFor(cx, textSwitchSite) }
 
 // SwitchSite is the package's SwitchSite in the language of msgs.
 func (msgs Messages) SwitchSite() string { return msgs.text(textSwitchSite) }
 
 // DeleteSite says "Delete"
 // in the language the app shows under cx.
-func DeleteSite(cx *core.Scope) string { return For(cx).DeleteSite() }
+func DeleteSite(cx *core.Scope) string { return textFor(cx, textDeleteSite) }
 
 // DeleteSite is the package's DeleteSite in the language of msgs.
 func (msgs Messages) DeleteSite() string { return msgs.text(textDeleteSite) }
@@ -4678,9 +5343,30 @@ func (msgs Messages) ExpandSites(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ExpandSites(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ExpandSites; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "expandSites", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ExpandSites; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "expandSites", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ExpandSites; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4711,133 +5397,133 @@ func (msgs Messages) ExpandSites(count int) string {
 
 // CollapseSites says "Hide site list"
 // in the language the app shows under cx.
-func CollapseSites(cx *core.Scope) string { return For(cx).CollapseSites() }
+func CollapseSites(cx *core.Scope) string { return textFor(cx, textCollapseSites) }
 
 // CollapseSites is the package's CollapseSites in the language of msgs.
 func (msgs Messages) CollapseSites() string { return msgs.text(textCollapseSites) }
 
 // DarkMode says "Dark mode"
 // in the language the app shows under cx.
-func DarkMode(cx *core.Scope) string { return For(cx).DarkMode() }
+func DarkMode(cx *core.Scope) string { return textFor(cx, textDarkMode) }
 
 // DarkMode is the package's DarkMode in the language of msgs.
 func (msgs Messages) DarkMode() string { return msgs.text(textDarkMode) }
 
 // DarkModeDesc says "Easier on the eyes at night and on OLED screens"
 // in the language the app shows under cx.
-func DarkModeDesc(cx *core.Scope) string { return For(cx).DarkModeDesc() }
+func DarkModeDesc(cx *core.Scope) string { return textFor(cx, textDarkModeDesc) }
 
 // DarkModeDesc is the package's DarkModeDesc in the language of msgs.
 func (msgs Messages) DarkModeDesc() string { return msgs.text(textDarkModeDesc) }
 
 // DefaultView says "Default file view"
 // in the language the app shows under cx.
-func DefaultView(cx *core.Scope) string { return For(cx).DefaultView() }
+func DefaultView(cx *core.Scope) string { return textFor(cx, textDefaultView) }
 
 // DefaultView is the package's DefaultView in the language of msgs.
 func (msgs Messages) DefaultView() string { return msgs.text(textDefaultView) }
 
 // DefaultViewDesc says "How a folder is laid out when you open it"
 // in the language the app shows under cx.
-func DefaultViewDesc(cx *core.Scope) string { return For(cx).DefaultViewDesc() }
+func DefaultViewDesc(cx *core.Scope) string { return textFor(cx, textDefaultViewDesc) }
 
 // DefaultViewDesc is the package's DefaultViewDesc in the language of msgs.
 func (msgs Messages) DefaultViewDesc() string { return msgs.text(textDefaultViewDesc) }
 
 // ViewListFull says "List view"
 // in the language the app shows under cx.
-func ViewListFull(cx *core.Scope) string { return For(cx).ViewListFull() }
+func ViewListFull(cx *core.Scope) string { return textFor(cx, textViewListFull) }
 
 // ViewListFull is the package's ViewListFull in the language of msgs.
 func (msgs Messages) ViewListFull() string { return msgs.text(textViewListFull) }
 
 // ViewGridFull says "Grid view"
 // in the language the app shows under cx.
-func ViewGridFull(cx *core.Scope) string { return For(cx).ViewGridFull() }
+func ViewGridFull(cx *core.Scope) string { return textFor(cx, textViewGridFull) }
 
 // ViewGridFull is the package's ViewGridFull in the language of msgs.
 func (msgs Messages) ViewGridFull() string { return msgs.text(textViewGridFull) }
 
 // DefaultSort says "Default sort order"
 // in the language the app shows under cx.
-func DefaultSort(cx *core.Scope) string { return For(cx).DefaultSort() }
+func DefaultSort(cx *core.Scope) string { return textFor(cx, textDefaultSort) }
 
 // DefaultSort is the package's DefaultSort in the language of msgs.
 func (msgs Messages) DefaultSort() string { return msgs.text(textDefaultSort) }
 
 // DefaultSortDesc says "Folders always come first"
 // in the language the app shows under cx.
-func DefaultSortDesc(cx *core.Scope) string { return For(cx).DefaultSortDesc() }
+func DefaultSortDesc(cx *core.Scope) string { return textFor(cx, textDefaultSortDesc) }
 
 // DefaultSortDesc is the package's DefaultSortDesc in the language of msgs.
 func (msgs Messages) DefaultSortDesc() string { return msgs.text(textDefaultSortDesc) }
 
 // SortByName says "By name"
 // in the language the app shows under cx.
-func SortByName(cx *core.Scope) string { return For(cx).SortByName() }
+func SortByName(cx *core.Scope) string { return textFor(cx, textSortByName) }
 
 // SortByName is the package's SortByName in the language of msgs.
 func (msgs Messages) SortByName() string { return msgs.text(textSortByName) }
 
 // SortBySize says "By size"
 // in the language the app shows under cx.
-func SortBySize(cx *core.Scope) string { return For(cx).SortBySize() }
+func SortBySize(cx *core.Scope) string { return textFor(cx, textSortBySize) }
 
 // SortBySize is the package's SortBySize in the language of msgs.
 func (msgs Messages) SortBySize() string { return msgs.text(textSortBySize) }
 
 // SortByDate says "By date"
 // in the language the app shows under cx.
-func SortByDate(cx *core.Scope) string { return For(cx).SortByDate() }
+func SortByDate(cx *core.Scope) string { return textFor(cx, textSortByDate) }
 
 // SortByDate is the package's SortByDate in the language of msgs.
 func (msgs Messages) SortByDate() string { return msgs.text(textSortByDate) }
 
 // FilesDirTitle says "Files page folder"
 // in the language the app shows under cx.
-func FilesDirTitle(cx *core.Scope) string { return For(cx).FilesDirTitle() }
+func FilesDirTitle(cx *core.Scope) string { return textFor(cx, textFilesDirTitle) }
 
 // FilesDirTitle is the package's FilesDirTitle in the language of msgs.
 func (msgs Messages) FilesDirTitle() string { return msgs.text(textFilesDirTitle) }
 
 // FilesDirDesc says "Where the app opens, and where it goes when you switch site"
 // in the language the app shows under cx.
-func FilesDirDesc(cx *core.Scope) string { return For(cx).FilesDirDesc() }
+func FilesDirDesc(cx *core.Scope) string { return textFor(cx, textFilesDirDesc) }
 
 // FilesDirDesc is the package's FilesDirDesc in the language of msgs.
 func (msgs Messages) FilesDirDesc() string { return msgs.text(textFilesDirDesc) }
 
 // OfflineDirTitle says "Offline download folder"
 // in the language the app shows under cx.
-func OfflineDirTitle(cx *core.Scope) string { return For(cx).OfflineDirTitle() }
+func OfflineDirTitle(cx *core.Scope) string { return textFor(cx, textOfflineDirTitle) }
 
 // OfflineDirTitle is the package's OfflineDirTitle in the language of msgs.
 func (msgs Messages) OfflineDirTitle() string { return msgs.text(textOfflineDirTitle) }
 
 // OfflineDirDesc says "Where offline downloads started from the root are saved"
 // in the language the app shows under cx.
-func OfflineDirDesc(cx *core.Scope) string { return For(cx).OfflineDirDesc() }
+func OfflineDirDesc(cx *core.Scope) string { return textFor(cx, textOfflineDirDesc) }
 
 // OfflineDirDesc is the package's OfflineDirDesc in the language of msgs.
 func (msgs Messages) OfflineDirDesc() string { return msgs.text(textOfflineDirDesc) }
 
 // LocalDirSettingTitle says "Download folder on this device"
 // in the language the app shows under cx.
-func LocalDirSettingTitle(cx *core.Scope) string { return For(cx).LocalDirSettingTitle() }
+func LocalDirSettingTitle(cx *core.Scope) string { return textFor(cx, textLocalDirSettingTitle) }
 
 // LocalDirSettingTitle is the package's LocalDirSettingTitle in the language of msgs.
 func (msgs Messages) LocalDirSettingTitle() string { return msgs.text(textLocalDirSettingTitle) }
 
 // LocalDirSettingDesc says "Defaults to the system Downloads folder; tap Change to pick another"
 // in the language the app shows under cx.
-func LocalDirSettingDesc(cx *core.Scope) string { return For(cx).LocalDirSettingDesc() }
+func LocalDirSettingDesc(cx *core.Scope) string { return textFor(cx, textLocalDirSettingDesc) }
 
 // LocalDirSettingDesc is the package's LocalDirSettingDesc in the language of msgs.
 func (msgs Messages) LocalDirSettingDesc() string { return msgs.text(textLocalDirSettingDesc) }
 
 // CacheTitle says "Thumbnail and folder cache"
 // in the language the app shows under cx.
-func CacheTitle(cx *core.Scope) string { return For(cx).CacheTitle() }
+func CacheTitle(cx *core.Scope) string { return textFor(cx, textCacheTitle) }
 
 // CacheTitle is the package's CacheTitle in the language of msgs.
 func (msgs Messages) CacheTitle() string { return msgs.text(textCacheTitle) }
@@ -4851,9 +5537,30 @@ func (msgs Messages) CacheUsed(size string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.CacheUsed(size))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].CacheUsed; f != nil {
-			return f(size)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "cacheUsed", size); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].CacheUsed; f != nil {
+					return f(size)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "cacheUsed", size); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].CacheUsed; f != nil {
+					return f(size)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4866,21 +5573,21 @@ func (msgs Messages) CacheUsed(size string) string {
 
 // CacheEmpty says "Cache is empty"
 // in the language the app shows under cx.
-func CacheEmpty(cx *core.Scope) string { return For(cx).CacheEmpty() }
+func CacheEmpty(cx *core.Scope) string { return textFor(cx, textCacheEmpty) }
 
 // CacheEmpty is the package's CacheEmpty in the language of msgs.
 func (msgs Messages) CacheEmpty() string { return msgs.text(textCacheEmpty) }
 
 // ClearCache says "Clear cache"
 // in the language the app shows under cx.
-func ClearCache(cx *core.Scope) string { return For(cx).ClearCache() }
+func ClearCache(cx *core.Scope) string { return textFor(cx, textClearCache) }
 
 // ClearCache is the package's ClearCache in the language of msgs.
 func (msgs Messages) ClearCache() string { return msgs.text(textClearCache) }
 
 // AboutTitle says "OpenList client"
 // in the language the app shows under cx.
-func AboutTitle(cx *core.Scope) string { return For(cx).AboutTitle() }
+func AboutTitle(cx *core.Scope) string { return textFor(cx, textAboutTitle) }
 
 // AboutTitle is the package's AboutTitle in the language of msgs.
 func (msgs Messages) AboutTitle() string { return msgs.text(textAboutTitle) }
@@ -4894,9 +5601,30 @@ func (msgs Messages) AboutDesc(version string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.AboutDesc(version))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].AboutDesc; f != nil {
-			return f(version)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "aboutDesc", version); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].AboutDesc; f != nil {
+					return f(version)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "aboutDesc", version); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].AboutDesc; f != nil {
+					return f(version)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -4909,182 +5637,189 @@ func (msgs Messages) AboutDesc(version string) string {
 
 // PreviewLabel says "File preview"
 // in the language the app shows under cx.
-func PreviewLabel(cx *core.Scope) string { return For(cx).PreviewLabel() }
+func PreviewLabel(cx *core.Scope) string { return textFor(cx, textPreviewLabel) }
 
 // PreviewLabel is the package's PreviewLabel in the language of msgs.
 func (msgs Messages) PreviewLabel() string { return msgs.text(textPreviewLabel) }
 
 // PreviewBackLabel says "Back to the file list"
 // in the language the app shows under cx.
-func PreviewBackLabel(cx *core.Scope) string { return For(cx).PreviewBackLabel() }
+func PreviewBackLabel(cx *core.Scope) string { return textFor(cx, textPreviewBackLabel) }
 
 // PreviewBackLabel is the package's PreviewBackLabel in the language of msgs.
 func (msgs Messages) PreviewBackLabel() string { return msgs.text(textPreviewBackLabel) }
 
 // PreviewDownloadLabel says "Download this file"
 // in the language the app shows under cx.
-func PreviewDownloadLabel(cx *core.Scope) string { return For(cx).PreviewDownloadLabel() }
+func PreviewDownloadLabel(cx *core.Scope) string { return textFor(cx, textPreviewDownloadLabel) }
 
 // PreviewDownloadLabel is the package's PreviewDownloadLabel in the language of msgs.
 func (msgs Messages) PreviewDownloadLabel() string { return msgs.text(textPreviewDownloadLabel) }
 
 // CopyDirectLink says "Copy direct link"
 // in the language the app shows under cx.
-func CopyDirectLink(cx *core.Scope) string { return For(cx).CopyDirectLink() }
+func CopyDirectLink(cx *core.Scope) string { return textFor(cx, textCopyDirectLink) }
 
 // CopyDirectLink is the package's CopyDirectLink in the language of msgs.
 func (msgs Messages) CopyDirectLink() string { return msgs.text(textCopyDirectLink) }
 
 // DownloadToDevice says "Download to this device"
 // in the language the app shows under cx.
-func DownloadToDevice(cx *core.Scope) string { return For(cx).DownloadToDevice() }
+func DownloadToDevice(cx *core.Scope) string { return textFor(cx, textDownloadToDevice) }
 
 // DownloadToDevice is the package's DownloadToDevice in the language of msgs.
 func (msgs Messages) DownloadToDevice() string { return msgs.text(textDownloadToDevice) }
 
 // FileSize says "File size"
 // in the language the app shows under cx.
-func FileSize(cx *core.Scope) string { return For(cx).FileSize() }
+func FileSize(cx *core.Scope) string { return textFor(cx, textFileSize) }
 
 // FileSize is the package's FileSize in the language of msgs.
 func (msgs Messages) FileSize() string { return msgs.text(textFileSize) }
 
 // FileModified says "Modified"
 // in the language the app shows under cx.
-func FileModified(cx *core.Scope) string { return For(cx).FileModified() }
+func FileModified(cx *core.Scope) string { return textFor(cx, textFileModified) }
 
 // FileModified is the package's FileModified in the language of msgs.
 func (msgs Messages) FileModified() string { return msgs.text(textFileModified) }
 
 // PreviewUnsupported says "This format can't be previewed online. Download it to open it."
 // in the language the app shows under cx.
-func PreviewUnsupported(cx *core.Scope) string { return For(cx).PreviewUnsupported() }
+func PreviewUnsupported(cx *core.Scope) string { return textFor(cx, textPreviewUnsupported) }
 
 // PreviewUnsupported is the package's PreviewUnsupported in the language of msgs.
 func (msgs Messages) PreviewUnsupported() string { return msgs.text(textPreviewUnsupported) }
 
 // PreviewLoadFailed says "Could not load this file"
 // in the language the app shows under cx.
-func PreviewLoadFailed(cx *core.Scope) string { return For(cx).PreviewLoadFailed() }
+func PreviewLoadFailed(cx *core.Scope) string { return textFor(cx, textPreviewLoadFailed) }
 
 // PreviewLoadFailed is the package's PreviewLoadFailed in the language of msgs.
 func (msgs Messages) PreviewLoadFailed() string { return msgs.text(textPreviewLoadFailed) }
 
 // PreviewTooLarge says "This file is too large to preview as text"
 // in the language the app shows under cx.
-func PreviewTooLarge(cx *core.Scope) string { return For(cx).PreviewTooLarge() }
+func PreviewTooLarge(cx *core.Scope) string { return textFor(cx, textPreviewTooLarge) }
 
 // PreviewTooLarge is the package's PreviewTooLarge in the language of msgs.
 func (msgs Messages) PreviewTooLarge() string { return msgs.text(textPreviewTooLarge) }
 
 // PreviewPlay says "Play"
 // in the language the app shows under cx.
-func PreviewPlay(cx *core.Scope) string { return For(cx).PreviewPlay() }
+func PreviewPlay(cx *core.Scope) string { return textFor(cx, textPreviewPlay) }
 
 // PreviewPlay is the package's PreviewPlay in the language of msgs.
 func (msgs Messages) PreviewPlay() string { return msgs.text(textPreviewPlay) }
 
 // PreviewPause says "Pause"
 // in the language the app shows under cx.
-func PreviewPause(cx *core.Scope) string { return For(cx).PreviewPause() }
+func PreviewPause(cx *core.Scope) string { return textFor(cx, textPreviewPause) }
 
 // PreviewPause is the package's PreviewPause in the language of msgs.
 func (msgs Messages) PreviewPause() string { return msgs.text(textPreviewPause) }
 
 // PreviewSpeedLabel says "Playback speed"
 // in the language the app shows under cx.
-func PreviewSpeedLabel(cx *core.Scope) string { return For(cx).PreviewSpeedLabel() }
+func PreviewSpeedLabel(cx *core.Scope) string { return textFor(cx, textPreviewSpeedLabel) }
 
 // PreviewSpeedLabel is the package's PreviewSpeedLabel in the language of msgs.
 func (msgs Messages) PreviewSpeedLabel() string { return msgs.text(textPreviewSpeedLabel) }
 
 // PreviewVideo says "Video preview"
 // in the language the app shows under cx.
-func PreviewVideo(cx *core.Scope) string { return For(cx).PreviewVideo() }
+func PreviewVideo(cx *core.Scope) string { return textFor(cx, textPreviewVideo) }
 
 // PreviewVideo is the package's PreviewVideo in the language of msgs.
 func (msgs Messages) PreviewVideo() string { return msgs.text(textPreviewVideo) }
 
 // PreviewAudio says "Audio preview"
 // in the language the app shows under cx.
-func PreviewAudio(cx *core.Scope) string { return For(cx).PreviewAudio() }
+func PreviewAudio(cx *core.Scope) string { return textFor(cx, textPreviewAudio) }
 
 // PreviewAudio is the package's PreviewAudio in the language of msgs.
 func (msgs Messages) PreviewAudio() string { return msgs.text(textPreviewAudio) }
 
+// PreviewAudioHint says "Tap the bar for playback controls"
+// in the language the app shows under cx.
+func PreviewAudioHint(cx *core.Scope) string { return textFor(cx, textPreviewAudioHint) }
+
+// PreviewAudioHint is the package's PreviewAudioHint in the language of msgs.
+func (msgs Messages) PreviewAudioHint() string { return msgs.text(textPreviewAudioHint) }
+
 // PreviewSeekLabel says "Playback position"
 // in the language the app shows under cx.
-func PreviewSeekLabel(cx *core.Scope) string { return For(cx).PreviewSeekLabel() }
+func PreviewSeekLabel(cx *core.Scope) string { return textFor(cx, textPreviewSeekLabel) }
 
 // PreviewSeekLabel is the package's PreviewSeekLabel in the language of msgs.
 func (msgs Messages) PreviewSeekLabel() string { return msgs.text(textPreviewSeekLabel) }
 
 // OfflineTasksTitle says "Offline downloads"
 // in the language the app shows under cx.
-func OfflineTasksTitle(cx *core.Scope) string { return For(cx).OfflineTasksTitle() }
+func OfflineTasksTitle(cx *core.Scope) string { return textFor(cx, textOfflineTasksTitle) }
 
 // OfflineTasksTitle is the package's OfflineTasksTitle in the language of msgs.
 func (msgs Messages) OfflineTasksTitle() string { return msgs.text(textOfflineTasksTitle) }
 
 // OfflineStateWaiting says "Waiting"
 // in the language the app shows under cx.
-func OfflineStateWaiting(cx *core.Scope) string { return For(cx).OfflineStateWaiting() }
+func OfflineStateWaiting(cx *core.Scope) string { return textFor(cx, textOfflineStateWaiting) }
 
 // OfflineStateWaiting is the package's OfflineStateWaiting in the language of msgs.
 func (msgs Messages) OfflineStateWaiting() string { return msgs.text(textOfflineStateWaiting) }
 
 // OfflineStateRunning says "Downloading"
 // in the language the app shows under cx.
-func OfflineStateRunning(cx *core.Scope) string { return For(cx).OfflineStateRunning() }
+func OfflineStateRunning(cx *core.Scope) string { return textFor(cx, textOfflineStateRunning) }
 
 // OfflineStateRunning is the package's OfflineStateRunning in the language of msgs.
 func (msgs Messages) OfflineStateRunning() string { return msgs.text(textOfflineStateRunning) }
 
 // OfflineStateDone says "Completed"
 // in the language the app shows under cx.
-func OfflineStateDone(cx *core.Scope) string { return For(cx).OfflineStateDone() }
+func OfflineStateDone(cx *core.Scope) string { return textFor(cx, textOfflineStateDone) }
 
 // OfflineStateDone is the package's OfflineStateDone in the language of msgs.
 func (msgs Messages) OfflineStateDone() string { return msgs.text(textOfflineStateDone) }
 
 // OfflineStateCanceling says "Canceling"
 // in the language the app shows under cx.
-func OfflineStateCanceling(cx *core.Scope) string { return For(cx).OfflineStateCanceling() }
+func OfflineStateCanceling(cx *core.Scope) string { return textFor(cx, textOfflineStateCanceling) }
 
 // OfflineStateCanceling is the package's OfflineStateCanceling in the language of msgs.
 func (msgs Messages) OfflineStateCanceling() string { return msgs.text(textOfflineStateCanceling) }
 
 // OfflineStateCanceled says "Canceled"
 // in the language the app shows under cx.
-func OfflineStateCanceled(cx *core.Scope) string { return For(cx).OfflineStateCanceled() }
+func OfflineStateCanceled(cx *core.Scope) string { return textFor(cx, textOfflineStateCanceled) }
 
 // OfflineStateCanceled is the package's OfflineStateCanceled in the language of msgs.
 func (msgs Messages) OfflineStateCanceled() string { return msgs.text(textOfflineStateCanceled) }
 
 // OfflineStateFailed says "Failed"
 // in the language the app shows under cx.
-func OfflineStateFailed(cx *core.Scope) string { return For(cx).OfflineStateFailed() }
+func OfflineStateFailed(cx *core.Scope) string { return textFor(cx, textOfflineStateFailed) }
 
 // OfflineStateFailed is the package's OfflineStateFailed in the language of msgs.
 func (msgs Messages) OfflineStateFailed() string { return msgs.text(textOfflineStateFailed) }
 
 // OfflineStateRetry says "Waiting to retry"
 // in the language the app shows under cx.
-func OfflineStateRetry(cx *core.Scope) string { return For(cx).OfflineStateRetry() }
+func OfflineStateRetry(cx *core.Scope) string { return textFor(cx, textOfflineStateRetry) }
 
 // OfflineStateRetry is the package's OfflineStateRetry in the language of msgs.
 func (msgs Messages) OfflineStateRetry() string { return msgs.text(textOfflineStateRetry) }
 
 // OfflineTransferTag says "Saving to storage"
 // in the language the app shows under cx.
-func OfflineTransferTag(cx *core.Scope) string { return For(cx).OfflineTransferTag() }
+func OfflineTransferTag(cx *core.Scope) string { return textFor(cx, textOfflineTransferTag) }
 
 // OfflineTransferTag is the package's OfflineTransferTag in the language of msgs.
 func (msgs Messages) OfflineTransferTag() string { return msgs.text(textOfflineTransferTag) }
 
 // OfflineNeedAdmin says "Sign in with an admin account to see offline download progress."
 // in the language the app shows under cx.
-func OfflineNeedAdmin(cx *core.Scope) string { return For(cx).OfflineNeedAdmin() }
+func OfflineNeedAdmin(cx *core.Scope) string { return textFor(cx, textOfflineNeedAdmin) }
 
 // OfflineNeedAdmin is the package's OfflineNeedAdmin in the language of msgs.
 func (msgs Messages) OfflineNeedAdmin() string { return msgs.text(textOfflineNeedAdmin) }
@@ -5100,9 +5835,30 @@ func (msgs Messages) OfflineLoadError(message string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.OfflineLoadError(message))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].OfflineLoadError; f != nil {
-			return f(message)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "offlineLoadError", message); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].OfflineLoadError; f != nil {
+					return f(message)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "offlineLoadError", message); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].OfflineLoadError; f != nil {
+					return f(message)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5115,49 +5871,49 @@ func (msgs Messages) OfflineLoadError(message string) string {
 
 // OfflineRefresh says "Refresh offline tasks"
 // in the language the app shows under cx.
-func OfflineRefresh(cx *core.Scope) string { return For(cx).OfflineRefresh() }
+func OfflineRefresh(cx *core.Scope) string { return textFor(cx, textOfflineRefresh) }
 
 // OfflineRefresh is the package's OfflineRefresh in the language of msgs.
 func (msgs Messages) OfflineRefresh() string { return msgs.text(textOfflineRefresh) }
 
 // OfflineClearDone says "Clear finished"
 // in the language the app shows under cx.
-func OfflineClearDone(cx *core.Scope) string { return For(cx).OfflineClearDone() }
+func OfflineClearDone(cx *core.Scope) string { return textFor(cx, textOfflineClearDone) }
 
 // OfflineClearDone is the package's OfflineClearDone in the language of msgs.
 func (msgs Messages) OfflineClearDone() string { return msgs.text(textOfflineClearDone) }
 
 // LocalDirAsk says "Ask for each download"
 // in the language the app shows under cx.
-func LocalDirAsk(cx *core.Scope) string { return For(cx).LocalDirAsk() }
+func LocalDirAsk(cx *core.Scope) string { return textFor(cx, textLocalDirAsk) }
 
 // LocalDirAsk is the package's LocalDirAsk in the language of msgs.
 func (msgs Messages) LocalDirAsk() string { return msgs.text(textLocalDirAsk) }
 
 // LocalDirAskDesc says "Choose where to save in the system's save dialog"
 // in the language the app shows under cx.
-func LocalDirAskDesc(cx *core.Scope) string { return For(cx).LocalDirAskDesc() }
+func LocalDirAskDesc(cx *core.Scope) string { return textFor(cx, textLocalDirAskDesc) }
 
 // LocalDirAskDesc is the package's LocalDirAskDesc in the language of msgs.
 func (msgs Messages) LocalDirAskDesc() string { return msgs.text(textLocalDirAskDesc) }
 
 // LocalDirNeedAccess says "This app may not write in this folder, so downloads use the system's save dialog. Allow \"All files access\" in System settings › Apps › OpenList › Permissions, then try again."
 // in the language the app shows under cx.
-func LocalDirNeedAccess(cx *core.Scope) string { return For(cx).LocalDirNeedAccess() }
+func LocalDirNeedAccess(cx *core.Scope) string { return textFor(cx, textLocalDirNeedAccess) }
 
 // LocalDirNeedAccess is the package's LocalDirNeedAccess in the language of msgs.
 func (msgs Messages) LocalDirNeedAccess() string { return msgs.text(textLocalDirNeedAccess) }
 
 // LocalDirNoPickerToast says "This folder can't be written to. Choose another."
 // in the language the app shows under cx.
-func LocalDirNoPickerToast(cx *core.Scope) string { return For(cx).LocalDirNoPickerToast() }
+func LocalDirNoPickerToast(cx *core.Scope) string { return textFor(cx, textLocalDirNoPickerToast) }
 
 // LocalDirNoPickerToast is the package's LocalDirNoPickerToast in the language of msgs.
 func (msgs Messages) LocalDirNoPickerToast() string { return msgs.text(textLocalDirNoPickerToast) }
 
 // SaveCancelled says "Save cancelled"
 // in the language the app shows under cx.
-func SaveCancelled(cx *core.Scope) string { return For(cx).SaveCancelled() }
+func SaveCancelled(cx *core.Scope) string { return textFor(cx, textSaveCancelled) }
 
 // SaveCancelled is the package's SaveCancelled in the language of msgs.
 func (msgs Messages) SaveCancelled() string { return msgs.text(textSaveCancelled) }
@@ -5171,9 +5927,30 @@ func (msgs Messages) WebTooLarge(size string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.WebTooLarge(size))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].WebTooLarge; f != nil {
-			return f(size)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "webTooLarge", size); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].WebTooLarge; f != nil {
+					return f(size)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "webTooLarge", size); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].WebTooLarge; f != nil {
+					return f(size)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5186,21 +5963,21 @@ func (msgs Messages) WebTooLarge(size string) string {
 
 // AccessTitle says "Permissions needed"
 // in the language the app shows under cx.
-func AccessTitle(cx *core.Scope) string { return For(cx).AccessTitle() }
+func AccessTitle(cx *core.Scope) string { return textFor(cx, textAccessTitle) }
 
 // AccessTitle is the package's AccessTitle in the language of msgs.
 func (msgs Messages) AccessTitle() string { return msgs.text(textAccessTitle) }
 
 // AccessIntro says "The app can't do everything it needs yet."
 // in the language the app shows under cx.
-func AccessIntro(cx *core.Scope) string { return For(cx).AccessIntro() }
+func AccessIntro(cx *core.Scope) string { return textFor(cx, textAccessIntro) }
 
 // AccessIntro is the package's AccessIntro in the language of msgs.
 func (msgs Messages) AccessIntro() string { return msgs.text(textAccessIntro) }
 
 // AccessFolderTitle says "Can't save to the download folder"
 // in the language the app shows under cx.
-func AccessFolderTitle(cx *core.Scope) string { return For(cx).AccessFolderTitle() }
+func AccessFolderTitle(cx *core.Scope) string { return textFor(cx, textAccessFolderTitle) }
 
 // AccessFolderTitle is the package's AccessFolderTitle in the language of msgs.
 func (msgs Messages) AccessFolderTitle() string { return msgs.text(textAccessFolderTitle) }
@@ -5214,9 +5991,30 @@ func (msgs Messages) AccessFolderDesc(dir string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.AccessFolderDesc(dir))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].AccessFolderDesc; f != nil {
-			return f(dir)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "accessFolderDesc", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].AccessFolderDesc; f != nil {
+					return f(dir)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "accessFolderDesc", dir); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].AccessFolderDesc; f != nil {
+					return f(dir)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5229,7 +6027,7 @@ func (msgs Messages) AccessFolderDesc(dir string) string {
 
 // AccessNetworkTitle says "Can't connect to the network"
 // in the language the app shows under cx.
-func AccessNetworkTitle(cx *core.Scope) string { return For(cx).AccessNetworkTitle() }
+func AccessNetworkTitle(cx *core.Scope) string { return textFor(cx, textAccessNetworkTitle) }
 
 // AccessNetworkTitle is the package's AccessNetworkTitle in the language of msgs.
 func (msgs Messages) AccessNetworkTitle() string { return msgs.text(textAccessNetworkTitle) }
@@ -5243,9 +6041,30 @@ func (msgs Messages) AccessNetworkDesc(host string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.AccessNetworkDesc(host))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].AccessNetworkDesc; f != nil {
-			return f(host)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "accessNetworkDesc", host); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].AccessNetworkDesc; f != nil {
+					return f(host)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "accessNetworkDesc", host); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].AccessNetworkDesc; f != nil {
+					return f(host)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5258,7 +6077,7 @@ func (msgs Messages) AccessNetworkDesc(host string) string {
 
 // AccessServerTitle says "This account is not allowed"
 // in the language the app shows under cx.
-func AccessServerTitle(cx *core.Scope) string { return For(cx).AccessServerTitle() }
+func AccessServerTitle(cx *core.Scope) string { return textFor(cx, textAccessServerTitle) }
 
 // AccessServerTitle is the package's AccessServerTitle in the language of msgs.
 func (msgs Messages) AccessServerTitle() string { return msgs.text(textAccessServerTitle) }
@@ -5272,9 +6091,30 @@ func (msgs Messages) AccessServerDesc(detail string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.AccessServerDesc(detail))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].AccessServerDesc; f != nil {
-			return f(detail)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "accessServerDesc", detail); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].AccessServerDesc; f != nil {
+					return f(detail)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "accessServerDesc", detail); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].AccessServerDesc; f != nil {
+					return f(detail)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5287,21 +6127,23 @@ func (msgs Messages) AccessServerDesc(detail string) string {
 
 // AccessKeychainTitle says "Can't keep your sign-in safely"
 // in the language the app shows under cx.
-func AccessKeychainTitle(cx *core.Scope) string { return For(cx).AccessKeychainTitle() }
+func AccessKeychainTitle(cx *core.Scope) string { return textFor(cx, textAccessKeychainTitle) }
 
 // AccessKeychainTitle is the package's AccessKeychainTitle in the language of msgs.
 func (msgs Messages) AccessKeychainTitle() string { return msgs.text(textAccessKeychainTitle) }
 
 // AccessKeychainDesc says "This system has no Secret Service to keep it in. Install and start GNOME Keyring or KWallet (for example sudo apt install gnome-keyring), sign in to your desktop and choose Check again. Until then your sign-in is kept only until the app closes, and is never written to disk."
 // in the language the app shows under cx.
-func AccessKeychainDesc(cx *core.Scope) string { return For(cx).AccessKeychainDesc() }
+func AccessKeychainDesc(cx *core.Scope) string { return textFor(cx, textAccessKeychainDesc) }
 
 // AccessKeychainDesc is the package's AccessKeychainDesc in the language of msgs.
 func (msgs Messages) AccessKeychainDesc() string { return msgs.text(textAccessKeychainDesc) }
 
 // AccessNotificationsTitle says "Allow notifications"
 // in the language the app shows under cx.
-func AccessNotificationsTitle(cx *core.Scope) string { return For(cx).AccessNotificationsTitle() }
+func AccessNotificationsTitle(cx *core.Scope) string {
+	return textFor(cx, textAccessNotificationsTitle)
+}
 
 // AccessNotificationsTitle is the package's AccessNotificationsTitle in the language of msgs.
 func (msgs Messages) AccessNotificationsTitle() string {
@@ -5310,14 +6152,16 @@ func (msgs Messages) AccessNotificationsTitle() string {
 
 // AccessNotificationsDesc says "OpenList can notify you when uploads, downloads or offline tasks finish or fail. Allow notifications so you do not have to keep watching the Transfers tab. iOS and Android usually ask only once; if you refuse, turn them on later in System Settings."
 // in the language the app shows under cx.
-func AccessNotificationsDesc(cx *core.Scope) string { return For(cx).AccessNotificationsDesc() }
+func AccessNotificationsDesc(cx *core.Scope) string { return textFor(cx, textAccessNotificationsDesc) }
 
 // AccessNotificationsDesc is the package's AccessNotificationsDesc in the language of msgs.
 func (msgs Messages) AccessNotificationsDesc() string { return msgs.text(textAccessNotificationsDesc) }
 
 // AccessAllowNotifications says "Allow notifications"
 // in the language the app shows under cx.
-func AccessAllowNotifications(cx *core.Scope) string { return For(cx).AccessAllowNotifications() }
+func AccessAllowNotifications(cx *core.Scope) string {
+	return textFor(cx, textAccessAllowNotifications)
+}
 
 // AccessAllowNotifications is the package's AccessAllowNotifications in the language of msgs.
 func (msgs Messages) AccessAllowNotifications() string {
@@ -5326,7 +6170,7 @@ func (msgs Messages) AccessAllowNotifications() string {
 
 // AccessBrowserTitle says "The browser blocked saving files"
 // in the language the app shows under cx.
-func AccessBrowserTitle(cx *core.Scope) string { return For(cx).AccessBrowserTitle() }
+func AccessBrowserTitle(cx *core.Scope) string { return textFor(cx, textAccessBrowserTitle) }
 
 // AccessBrowserTitle is the package's AccessBrowserTitle in the language of msgs.
 func (msgs Messages) AccessBrowserTitle() string { return msgs.text(textAccessBrowserTitle) }
@@ -5342,9 +6186,30 @@ func (msgs Messages) AccessBrowserDesc(detail string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.AccessBrowserDesc(detail))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].AccessBrowserDesc; f != nil {
-			return f(detail)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "accessBrowserDesc", detail); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].AccessBrowserDesc; f != nil {
+					return f(detail)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "accessBrowserDesc", detail); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].AccessBrowserDesc; f != nil {
+					return f(detail)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5357,28 +6222,30 @@ func (msgs Messages) AccessBrowserDesc(detail string) string {
 
 // AccessOpenSettings says "Open System Settings"
 // in the language the app shows under cx.
-func AccessOpenSettings(cx *core.Scope) string { return For(cx).AccessOpenSettings() }
+func AccessOpenSettings(cx *core.Scope) string { return textFor(cx, textAccessOpenSettings) }
 
 // AccessOpenSettings is the package's AccessOpenSettings in the language of msgs.
 func (msgs Messages) AccessOpenSettings() string { return msgs.text(textAccessOpenSettings) }
 
 // AccessChooseFolder says "Choose another folder"
 // in the language the app shows under cx.
-func AccessChooseFolder(cx *core.Scope) string { return For(cx).AccessChooseFolder() }
+func AccessChooseFolder(cx *core.Scope) string { return textFor(cx, textAccessChooseFolder) }
 
 // AccessChooseFolder is the package's AccessChooseFolder in the language of msgs.
 func (msgs Messages) AccessChooseFolder() string { return msgs.text(textAccessChooseFolder) }
 
 // AccessAllowFolder says "Allow access to the folder"
 // in the language the app shows under cx.
-func AccessAllowFolder(cx *core.Scope) string { return For(cx).AccessAllowFolder() }
+func AccessAllowFolder(cx *core.Scope) string { return textFor(cx, textAccessAllowFolder) }
 
 // AccessAllowFolder is the package's AccessAllowFolder in the language of msgs.
 func (msgs Messages) AccessAllowFolder() string { return msgs.text(textAccessAllowFolder) }
 
 // AccessUseBrowserDownload says "Use the browser's download"
 // in the language the app shows under cx.
-func AccessUseBrowserDownload(cx *core.Scope) string { return For(cx).AccessUseBrowserDownload() }
+func AccessUseBrowserDownload(cx *core.Scope) string {
+	return textFor(cx, textAccessUseBrowserDownload)
+}
 
 // AccessUseBrowserDownload is the package's AccessUseBrowserDownload in the language of msgs.
 func (msgs Messages) AccessUseBrowserDownload() string {
@@ -5387,91 +6254,91 @@ func (msgs Messages) AccessUseBrowserDownload() string {
 
 // AccessSignIn says "Sign in again"
 // in the language the app shows under cx.
-func AccessSignIn(cx *core.Scope) string { return For(cx).AccessSignIn() }
+func AccessSignIn(cx *core.Scope) string { return textFor(cx, textAccessSignIn) }
 
 // AccessSignIn is the package's AccessSignIn in the language of msgs.
 func (msgs Messages) AccessSignIn() string { return msgs.text(textAccessSignIn) }
 
 // AccessLater says "Later"
 // in the language the app shows under cx.
-func AccessLater(cx *core.Scope) string { return For(cx).AccessLater() }
+func AccessLater(cx *core.Scope) string { return textFor(cx, textAccessLater) }
 
 // AccessLater is the package's AccessLater in the language of msgs.
 func (msgs Messages) AccessLater() string { return msgs.text(textAccessLater) }
 
 // AccessRecheck says "Check again"
 // in the language the app shows under cx.
-func AccessRecheck(cx *core.Scope) string { return For(cx).AccessRecheck() }
+func AccessRecheck(cx *core.Scope) string { return textFor(cx, textAccessRecheck) }
 
 // AccessRecheck is the package's AccessRecheck in the language of msgs.
 func (msgs Messages) AccessRecheck() string { return msgs.text(textAccessRecheck) }
 
 // ToastSettingsManual says "Couldn't open System Settings from here. Open it yourself and allow this app."
 // in the language the app shows under cx.
-func ToastSettingsManual(cx *core.Scope) string { return For(cx).ToastSettingsManual() }
+func ToastSettingsManual(cx *core.Scope) string { return textFor(cx, textToastSettingsManual) }
 
 // ToastSettingsManual is the package's ToastSettingsManual in the language of msgs.
 func (msgs Messages) ToastSettingsManual() string { return msgs.text(textToastSettingsManual) }
 
 // ToastFolderAllowed says "Access to the folder is allowed"
 // in the language the app shows under cx.
-func ToastFolderAllowed(cx *core.Scope) string { return For(cx).ToastFolderAllowed() }
+func ToastFolderAllowed(cx *core.Scope) string { return textFor(cx, textToastFolderAllowed) }
 
 // ToastFolderAllowed is the package's ToastFolderAllowed in the language of msgs.
 func (msgs Messages) ToastFolderAllowed() string { return msgs.text(textToastFolderAllowed) }
 
 // ToastBrowserDownloadOn says "Downloads now use the browser's own download"
 // in the language the app shows under cx.
-func ToastBrowserDownloadOn(cx *core.Scope) string { return For(cx).ToastBrowserDownloadOn() }
+func ToastBrowserDownloadOn(cx *core.Scope) string { return textFor(cx, textToastBrowserDownloadOn) }
 
 // ToastBrowserDownloadOn is the package's ToastBrowserDownloadOn in the language of msgs.
 func (msgs Messages) ToastBrowserDownloadOn() string { return msgs.text(textToastBrowserDownloadOn) }
 
 // ToastAccessOk says "All permissions are in place"
 // in the language the app shows under cx.
-func ToastAccessOk(cx *core.Scope) string { return For(cx).ToastAccessOk() }
+func ToastAccessOk(cx *core.Scope) string { return textFor(cx, textToastAccessOk) }
 
 // ToastAccessOk is the package's ToastAccessOk in the language of msgs.
 func (msgs Messages) ToastAccessOk() string { return msgs.text(textToastAccessOk) }
 
 // ToastNotifyReady says "Notifications are ready"
 // in the language the app shows under cx.
-func ToastNotifyReady(cx *core.Scope) string { return For(cx).ToastNotifyReady() }
+func ToastNotifyReady(cx *core.Scope) string { return textFor(cx, textToastNotifyReady) }
 
 // ToastNotifyReady is the package's ToastNotifyReady in the language of msgs.
 func (msgs Messages) ToastNotifyReady() string { return msgs.text(textToastNotifyReady) }
 
 // ToastNoFolderPicker says "This browser can't choose a folder to save in. Try Chrome or Edge."
 // in the language the app shows under cx.
-func ToastNoFolderPicker(cx *core.Scope) string { return For(cx).ToastNoFolderPicker() }
+func ToastNoFolderPicker(cx *core.Scope) string { return textFor(cx, textToastNoFolderPicker) }
 
 // ToastNoFolderPicker is the package's ToastNoFolderPicker in the language of msgs.
 func (msgs Messages) ToastNoFolderPicker() string { return msgs.text(textToastNoFolderPicker) }
 
 // LocalDirNone says "Not set · downloads use the browser's own download"
 // in the language the app shows under cx.
-func LocalDirNone(cx *core.Scope) string { return For(cx).LocalDirNone() }
+func LocalDirNone(cx *core.Scope) string { return textFor(cx, textLocalDirNone) }
 
 // LocalDirNone is the package's LocalDirNone in the language of msgs.
 func (msgs Messages) LocalDirNone() string { return msgs.text(textLocalDirNone) }
 
 // SiteRoleAdmin says "Admin"
 // in the language the app shows under cx.
-func SiteRoleAdmin(cx *core.Scope) string { return For(cx).SiteRoleAdmin() }
+func SiteRoleAdmin(cx *core.Scope) string { return textFor(cx, textSiteRoleAdmin) }
 
 // SiteRoleAdmin is the package's SiteRoleAdmin in the language of msgs.
 func (msgs Messages) SiteRoleAdmin() string { return msgs.text(textSiteRoleAdmin) }
 
 // SiteRoleUser says "User"
 // in the language the app shows under cx.
-func SiteRoleUser(cx *core.Scope) string { return For(cx).SiteRoleUser() }
+func SiteRoleUser(cx *core.Scope) string { return textFor(cx, textSiteRoleUser) }
 
 // SiteRoleUser is the package's SiteRoleUser in the language of msgs.
 func (msgs Messages) SiteRoleUser() string { return msgs.text(textSiteRoleUser) }
 
 // SiteRoleGuest says "Guest"
 // in the language the app shows under cx.
-func SiteRoleGuest(cx *core.Scope) string { return For(cx).SiteRoleGuest() }
+func SiteRoleGuest(cx *core.Scope) string { return textFor(cx, textSiteRoleGuest) }
 
 // SiteRoleGuest is the package's SiteRoleGuest in the language of msgs.
 func (msgs Messages) SiteRoleGuest() string { return msgs.text(textSiteRoleGuest) }
@@ -5487,9 +6354,30 @@ func (msgs Messages) SiteAuthOk(user string, role string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.SiteAuthOk(user, role))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].SiteAuthOk; f != nil {
-			return f(user, role)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "siteAuthOk", user, role); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].SiteAuthOk; f != nil {
+					return f(user, role)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "siteAuthOk", user, role); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].SiteAuthOk; f != nil {
+					return f(user, role)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5502,17 +6390,73 @@ func (msgs Messages) SiteAuthOk(user string, role string) string {
 
 // SiteAuthGuest says "Browsing as a guest"
 // in the language the app shows under cx.
-func SiteAuthGuest(cx *core.Scope) string { return For(cx).SiteAuthGuest() }
+func SiteAuthGuest(cx *core.Scope) string { return textFor(cx, textSiteAuthGuest) }
 
 // SiteAuthGuest is the package's SiteAuthGuest in the language of msgs.
 func (msgs Messages) SiteAuthGuest() string { return msgs.text(textSiteAuthGuest) }
 
 // SiteNeedLogin says "Not signed in"
 // in the language the app shows under cx.
-func SiteNeedLogin(cx *core.Scope) string { return For(cx).SiteNeedLogin() }
+func SiteNeedLogin(cx *core.Scope) string { return textFor(cx, textSiteNeedLogin) }
 
 // SiteNeedLogin is the package's SiteNeedLogin in the language of msgs.
 func (msgs Messages) SiteNeedLogin() string { return msgs.text(textSiteNeedLogin) }
+
+// SiteRelogin says "The sign-in expired; signing in again…"
+// in the language the app shows under cx.
+func SiteRelogin(cx *core.Scope) string { return textFor(cx, textSiteRelogin) }
+
+// SiteRelogin is the package's SiteRelogin in the language of msgs.
+func (msgs Messages) SiteRelogin() string { return msgs.text(textSiteRelogin) }
+
+// SiteReloginFailed says "Automatic sign-in failed; enter the password again"
+// in the language the app shows under cx.
+func SiteReloginFailed(cx *core.Scope) string { return textFor(cx, textSiteReloginFailed) }
+
+// SiteReloginFailed is the package's SiteReloginFailed in the language of msgs.
+func (msgs Messages) SiteReloginFailed() string { return msgs.text(textSiteReloginFailed) }
+
+// SignInAgainAction says "Sign in again"
+// in the language the app shows under cx.
+func SignInAgainAction(cx *core.Scope) string { return textFor(cx, textSignInAgainAction) }
+
+// SignInAgainAction is the package's SignInAgainAction in the language of msgs.
+func (msgs Messages) SignInAgainAction() string { return msgs.text(textSignInAgainAction) }
+
+// FilesReloginTitle says "The sign-in expired; signing in again…"
+// in the language the app shows under cx.
+func FilesReloginTitle(cx *core.Scope) string { return textFor(cx, textFilesReloginTitle) }
+
+// FilesReloginTitle is the package's FilesReloginTitle in the language of msgs.
+func (msgs Messages) FilesReloginTitle() string { return msgs.text(textFilesReloginTitle) }
+
+// FilesReloginDesc says "The app is using the login saved on this device to reconnect. One moment."
+// in the language the app shows under cx.
+func FilesReloginDesc(cx *core.Scope) string { return textFor(cx, textFilesReloginDesc) }
+
+// FilesReloginDesc is the package's FilesReloginDesc in the language of msgs.
+func (msgs Messages) FilesReloginDesc() string { return msgs.text(textFilesReloginDesc) }
+
+// FilesReloginButton says "Signing in again"
+// in the language the app shows under cx.
+func FilesReloginButton(cx *core.Scope) string { return textFor(cx, textFilesReloginButton) }
+
+// FilesReloginButton is the package's FilesReloginButton in the language of msgs.
+func (msgs Messages) FilesReloginButton() string { return msgs.text(textFilesReloginButton) }
+
+// FilesReloginFailedTitle says "Automatic sign-in failed"
+// in the language the app shows under cx.
+func FilesReloginFailedTitle(cx *core.Scope) string { return textFor(cx, textFilesReloginFailedTitle) }
+
+// FilesReloginFailedTitle is the package's FilesReloginFailedTitle in the language of msgs.
+func (msgs Messages) FilesReloginFailedTitle() string { return msgs.text(textFilesReloginFailedTitle) }
+
+// FilesReloginFailedDesc says "The saved login no longer works, perhaps because the password changed. Enter the password to sign in again."
+// in the language the app shows under cx.
+func FilesReloginFailedDesc(cx *core.Scope) string { return textFor(cx, textFilesReloginFailedDesc) }
+
+// FilesReloginFailedDesc is the package's FilesReloginFailedDesc in the language of msgs.
+func (msgs Messages) FilesReloginFailedDesc() string { return msgs.text(textFilesReloginFailedDesc) }
 
 // SiteAccountDisabled says "Account {user} is disabled"
 // in the language the app shows under cx.
@@ -5525,9 +6469,30 @@ func (msgs Messages) SiteAccountDisabled(user string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.SiteAccountDisabled(user))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].SiteAccountDisabled; f != nil {
-			return f(user)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "siteAccountDisabled", user); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].SiteAccountDisabled; f != nil {
+					return f(user)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "siteAccountDisabled", user); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].SiteAccountDisabled; f != nil {
+					return f(user)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5540,7 +6505,7 @@ func (msgs Messages) SiteAccountDisabled(user string) string {
 
 // SiteUnreachable says "Can't connect"
 // in the language the app shows under cx.
-func SiteUnreachable(cx *core.Scope) string { return For(cx).SiteUnreachable() }
+func SiteUnreachable(cx *core.Scope) string { return textFor(cx, textSiteUnreachable) }
 
 // SiteUnreachable is the package's SiteUnreachable in the language of msgs.
 func (msgs Messages) SiteUnreachable() string { return msgs.text(textSiteUnreachable) }
@@ -5556,9 +6521,30 @@ func (msgs Messages) ToastSiteAuthOk(name string, user string, latency string) s
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSiteAuthOk(name, user, latency))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSiteAuthOk; f != nil {
-			return f(name, user, latency)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSiteAuthOk", name, user, latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSiteAuthOk; f != nil {
+					return f(name, user, latency)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSiteAuthOk", name, user, latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSiteAuthOk; f != nil {
+					return f(name, user, latency)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5580,9 +6566,30 @@ func (msgs Messages) ToastSiteGuest(name string, latency string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSiteGuest(name, latency))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSiteGuest; f != nil {
-			return f(name, latency)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSiteGuest", name, latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSiteGuest; f != nil {
+					return f(name, latency)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSiteGuest", name, latency); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSiteGuest; f != nil {
+					return f(name, latency)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5602,15 +6609,122 @@ func (msgs Messages) ToastSiteNeedLogin(name string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSiteNeedLogin(name))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSiteNeedLogin; f != nil {
-			return f(name)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSiteNeedLogin", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSiteNeedLogin; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSiteNeedLogin", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSiteNeedLogin; f != nil {
+					return f(name)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(name) + ": not signed in, or the sign-in expired. Sign in again."
 		case "zh-Hans":
 			return name + "：未登录或登录已过期，请重新登录"
+		}
+	}
+}
+
+// ToastReloginDone says "{name}: the sign-in expired and the app signed in again"
+// in the language the app shows under cx.
+func ToastReloginDone(cx *core.Scope, name string) string { return For(cx).ToastReloginDone(name) }
+
+// ToastReloginDone is the package's ToastReloginDone in the language of msgs.
+func (msgs Messages) ToastReloginDone(name string) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastReloginDone(name))
+	}
+	s := supplied.Load()
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastReloginDone", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastReloginDone; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastReloginDone", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastReloginDone; f != nil {
+					return f(name)
+				}
+			}
+		}
+		switch lang {
+		case "", "en":
+			return msgs.arg(name) + ": the sign-in expired and the app signed in again"
+		case "zh-Hans":
+			return name + "：登录已过期，已自动重新登录"
+		}
+	}
+}
+
+// ToastReloginFailed says "{name}: automatic sign-in failed. Enter the password."
+// in the language the app shows under cx.
+func ToastReloginFailed(cx *core.Scope, name string) string { return For(cx).ToastReloginFailed(name) }
+
+// ToastReloginFailed is the package's ToastReloginFailed in the language of msgs.
+func (msgs Messages) ToastReloginFailed(name string) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastReloginFailed(name))
+	}
+	s := supplied.Load()
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastReloginFailed", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastReloginFailed; f != nil {
+					return f(name)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastReloginFailed", name); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastReloginFailed; f != nil {
+					return f(name)
+				}
+			}
+		}
+		switch lang {
+		case "", "en":
+			return msgs.arg(name) + ": automatic sign-in failed. Enter the password."
+		case "zh-Hans":
+			return name + "：自动重新登录失败，请重新输入密码"
 		}
 	}
 }
@@ -5626,9 +6740,30 @@ func (msgs Messages) ToastSiteDisabled(name string, user string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSiteDisabled(name, user))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSiteDisabled; f != nil {
-			return f(name, user)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSiteDisabled", name, user); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSiteDisabled; f != nil {
+					return f(name, user)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSiteDisabled", name, user); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSiteDisabled; f != nil {
+					return f(name, user)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5650,9 +6785,30 @@ func (msgs Messages) ToastSiteFailReason(name string, reason string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ToastSiteFailReason(name, reason))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ToastSiteFailReason; f != nil {
-			return f(name, reason)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "toastSiteFailReason", name, reason); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ToastSiteFailReason; f != nil {
+					return f(name, reason)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "toastSiteFailReason", name, reason); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ToastSiteFailReason; f != nil {
+					return f(name, reason)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5674,9 +6830,30 @@ func (msgs Messages) SiteStatusLine(url string, status string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.SiteStatusLine(url, status))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].SiteStatusLine; f != nil {
-			return f(url, status)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "siteStatusLine", url, status); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].SiteStatusLine; f != nil {
+					return f(url, status)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "siteStatusLine", url, status); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].SiteStatusLine; f != nil {
+					return f(url, status)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5690,7 +6867,7 @@ func (msgs Messages) SiteStatusLine(url string, status string) string {
 // TransferBannerProgressHeading says "OpenList Client · Transfer progress"
 // in the language the app shows under cx.
 func TransferBannerProgressHeading(cx *core.Scope) string {
-	return For(cx).TransferBannerProgressHeading()
+	return textFor(cx, textTransferBannerProgressHeading)
 }
 
 // TransferBannerProgressHeading is the package's TransferBannerProgressHeading in the language of msgs.
@@ -5701,7 +6878,7 @@ func (msgs Messages) TransferBannerProgressHeading() string {
 // TransferBannerSummaryHeading says "OpenList Client · Transfer summary"
 // in the language the app shows under cx.
 func TransferBannerSummaryHeading(cx *core.Scope) string {
-	return For(cx).TransferBannerSummaryHeading()
+	return textFor(cx, textTransferBannerSummaryHeading)
 }
 
 // TransferBannerSummaryHeading is the package's TransferBannerSummaryHeading in the language of msgs.
@@ -5720,9 +6897,30 @@ func (msgs Messages) TransferBannerSummaryBody(downloaded string, uploaded strin
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.TransferBannerSummaryBody(downloaded, uploaded))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].TransferBannerSummaryBody; f != nil {
-			return f(downloaded, uploaded)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "transferBannerSummaryBody", downloaded, uploaded); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].TransferBannerSummaryBody; f != nil {
+					return f(downloaded, uploaded)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "transferBannerSummaryBody", downloaded, uploaded); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].TransferBannerSummaryBody; f != nil {
+					return f(downloaded, uploaded)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5735,7 +6933,9 @@ func (msgs Messages) TransferBannerSummaryBody(downloaded string, uploaded strin
 
 // TransferBannerCloseLabel says "Dismiss transfer summary"
 // in the language the app shows under cx.
-func TransferBannerCloseLabel(cx *core.Scope) string { return For(cx).TransferBannerCloseLabel() }
+func TransferBannerCloseLabel(cx *core.Scope) string {
+	return textFor(cx, textTransferBannerCloseLabel)
+}
 
 // TransferBannerCloseLabel is the package's TransferBannerCloseLabel in the language of msgs.
 func (msgs Messages) TransferBannerCloseLabel() string {
@@ -5744,42 +6944,42 @@ func (msgs Messages) TransferBannerCloseLabel() string {
 
 // GroupDesktop says "Background running"
 // in the language the app shows under cx.
-func GroupDesktop(cx *core.Scope) string { return For(cx).GroupDesktop() }
+func GroupDesktop(cx *core.Scope) string { return textFor(cx, textGroupDesktop) }
 
 // GroupDesktop is the package's GroupDesktop in the language of msgs.
 func (msgs Messages) GroupDesktop() string { return msgs.text(textGroupDesktop) }
 
 // CloseToTrayTitle says "Minimize to tray when closing window"
 // in the language the app shows under cx.
-func CloseToTrayTitle(cx *core.Scope) string { return For(cx).CloseToTrayTitle() }
+func CloseToTrayTitle(cx *core.Scope) string { return textFor(cx, textCloseToTrayTitle) }
 
 // CloseToTrayTitle is the package's CloseToTrayTitle in the language of msgs.
 func (msgs Messages) CloseToTrayTitle() string { return msgs.text(textCloseToTrayTitle) }
 
 // CloseToTrayDesc says "Keep transfers running in the system tray after closing the main window; click the tray icon to reopen"
 // in the language the app shows under cx.
-func CloseToTrayDesc(cx *core.Scope) string { return For(cx).CloseToTrayDesc() }
+func CloseToTrayDesc(cx *core.Scope) string { return textFor(cx, textCloseToTrayDesc) }
 
 // CloseToTrayDesc is the package's CloseToTrayDesc in the language of msgs.
 func (msgs Messages) CloseToTrayDesc() string { return msgs.text(textCloseToTrayDesc) }
 
 // ToastCloseToTrayOn says "Closing the window will minimize to the system tray"
 // in the language the app shows under cx.
-func ToastCloseToTrayOn(cx *core.Scope) string { return For(cx).ToastCloseToTrayOn() }
+func ToastCloseToTrayOn(cx *core.Scope) string { return textFor(cx, textToastCloseToTrayOn) }
 
 // ToastCloseToTrayOn is the package's ToastCloseToTrayOn in the language of msgs.
 func (msgs Messages) ToastCloseToTrayOn() string { return msgs.text(textToastCloseToTrayOn) }
 
 // ToastCloseToTrayOff says "Closing the window will quit (confirming if transfers are active)"
 // in the language the app shows under cx.
-func ToastCloseToTrayOff(cx *core.Scope) string { return For(cx).ToastCloseToTrayOff() }
+func ToastCloseToTrayOff(cx *core.Scope) string { return textFor(cx, textToastCloseToTrayOff) }
 
 // ToastCloseToTrayOff is the package's ToastCloseToTrayOff in the language of msgs.
 func (msgs Messages) ToastCloseToTrayOff() string { return msgs.text(textToastCloseToTrayOff) }
 
 // TrayTooltipIdle says "OpenList · No active transfers"
 // in the language the app shows under cx.
-func TrayTooltipIdle(cx *core.Scope) string { return For(cx).TrayTooltipIdle() }
+func TrayTooltipIdle(cx *core.Scope) string { return textFor(cx, textTrayTooltipIdle) }
 
 // TrayTooltipIdle is the package's TrayTooltipIdle in the language of msgs.
 func (msgs Messages) TrayTooltipIdle() string { return msgs.text(textTrayTooltipIdle) }
@@ -5795,9 +6995,30 @@ func (msgs Messages) TrayTooltipActive(count int, percent string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.TrayTooltipActive(count, percent))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].TrayTooltipActive; f != nil {
-			return f(count, percent)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "trayTooltipActive", count, percent); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].TrayTooltipActive; f != nil {
+					return f(count, percent)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "trayTooltipActive", count, percent); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].TrayTooltipActive; f != nil {
+					return f(count, percent)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5834,7 +7055,7 @@ func (msgs Messages) TrayTooltipActive(count int, percent string) string {
 
 // TrayMenuIdle says "No active transfers"
 // in the language the app shows under cx.
-func TrayMenuIdle(cx *core.Scope) string { return For(cx).TrayMenuIdle() }
+func TrayMenuIdle(cx *core.Scope) string { return textFor(cx, textTrayMenuIdle) }
 
 // TrayMenuIdle is the package's TrayMenuIdle in the language of msgs.
 func (msgs Messages) TrayMenuIdle() string { return msgs.text(textTrayMenuIdle) }
@@ -5850,9 +7071,30 @@ func (msgs Messages) TrayMenuActive(count int, percent string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.TrayMenuActive(count, percent))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].TrayMenuActive; f != nil {
-			return f(count, percent)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "trayMenuActive", count, percent); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].TrayMenuActive; f != nil {
+					return f(count, percent)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "trayMenuActive", count, percent); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].TrayMenuActive; f != nil {
+					return f(count, percent)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5887,28 +7129,28 @@ func (msgs Messages) TrayMenuActive(count int, percent string) string {
 
 // TrayShowWindow says "Show window"
 // in the language the app shows under cx.
-func TrayShowWindow(cx *core.Scope) string { return For(cx).TrayShowWindow() }
+func TrayShowWindow(cx *core.Scope) string { return textFor(cx, textTrayShowWindow) }
 
 // TrayShowWindow is the package's TrayShowWindow in the language of msgs.
 func (msgs Messages) TrayShowWindow() string { return msgs.text(textTrayShowWindow) }
 
 // TrayOpenTransfers says "Open transfers"
 // in the language the app shows under cx.
-func TrayOpenTransfers(cx *core.Scope) string { return For(cx).TrayOpenTransfers() }
+func TrayOpenTransfers(cx *core.Scope) string { return textFor(cx, textTrayOpenTransfers) }
 
 // TrayOpenTransfers is the package's TrayOpenTransfers in the language of msgs.
 func (msgs Messages) TrayOpenTransfers() string { return msgs.text(textTrayOpenTransfers) }
 
 // TrayQuit says "Quit OpenList"
 // in the language the app shows under cx.
-func TrayQuit(cx *core.Scope) string { return For(cx).TrayQuit() }
+func TrayQuit(cx *core.Scope) string { return textFor(cx, textTrayQuit) }
 
 // TrayQuit is the package's TrayQuit in the language of msgs.
 func (msgs Messages) TrayQuit() string { return msgs.text(textTrayQuit) }
 
 // QuitConfirmTitle says "Transfers still in progress"
 // in the language the app shows under cx.
-func QuitConfirmTitle(cx *core.Scope) string { return For(cx).QuitConfirmTitle() }
+func QuitConfirmTitle(cx *core.Scope) string { return textFor(cx, textQuitConfirmTitle) }
 
 // QuitConfirmTitle is the package's QuitConfirmTitle in the language of msgs.
 func (msgs Messages) QuitConfirmTitle() string { return msgs.text(textQuitConfirmTitle) }
@@ -5922,9 +7164,30 @@ func (msgs Messages) QuitConfirmBody(count int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.QuitConfirmBody(count))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].QuitConfirmBody; f != nil {
-			return f(count)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "quitConfirmBody", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].QuitConfirmBody; f != nil {
+					return f(count)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "quitConfirmBody", count); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].QuitConfirmBody; f != nil {
+					return f(count)
+				}
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -5953,14 +7216,14 @@ func (msgs Messages) QuitConfirmBody(count int) string {
 
 // QuitConfirmCancel says "Keep transferring"
 // in the language the app shows under cx.
-func QuitConfirmCancel(cx *core.Scope) string { return For(cx).QuitConfirmCancel() }
+func QuitConfirmCancel(cx *core.Scope) string { return textFor(cx, textQuitConfirmCancel) }
 
 // QuitConfirmCancel is the package's QuitConfirmCancel in the language of msgs.
 func (msgs Messages) QuitConfirmCancel() string { return msgs.text(textQuitConfirmCancel) }
 
 // QuitConfirmAction says "Quit app"
 // in the language the app shows under cx.
-func QuitConfirmAction(cx *core.Scope) string { return For(cx).QuitConfirmAction() }
+func QuitConfirmAction(cx *core.Scope) string { return textFor(cx, textQuitConfirmAction) }
 
 // QuitConfirmAction is the package's QuitConfirmAction in the language of msgs.
 func (msgs Messages) QuitConfirmAction() string { return msgs.text(textQuitConfirmAction) }
