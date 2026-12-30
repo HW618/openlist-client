@@ -114,6 +114,25 @@ func TestUnauthorized(t *testing.T) {
 	}
 }
 
+func TestListMakesThumbAbsolute(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/fs/list", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success", "data": map[string]any{
+			"content": []map[string]any{{"name": "photo.jpg", "type": 5, "thumb": "/thumb/photo.jpg"}},
+		}})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL}
+	l, err := c.List(context.Background(), "/", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l.Entries) != 1 || l.Entries[0].Thumb != srv.URL+"/thumb/photo.jpg" {
+		t.Fatalf("thumb = %+v", l.Entries)
+	}
+}
+
 func TestGetMakesRawURLAbsolute(t *testing.T) {
 	f, c := newFake(t)
 	o, err := c.Get(context.Background(), "/movie.mp4")
@@ -264,6 +283,24 @@ func TestAbsoluteRejectsNonHTTPSchemes(t *testing.T) {
 		if got := c.Absolute(in); got != want {
 			t.Errorf("Absolute(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestAbsoluteRewritesLoopbackToTheSiteHost(t *testing.T) {
+	c := &Client{BaseURL: "http://10.0.2.2:5244"}
+	got := c.Absolute("http://127.0.0.1:5244/p/local/Media/photo.jpg?sign=abc")
+	want := "http://10.0.2.2:5244/p/local/Media/photo.jpg?sign=abc"
+	if got != want {
+		t.Fatalf("Absolute loopback = %q, want %q", got, want)
+	}
+	keep := &Client{BaseURL: "http://127.0.0.1:5244"}
+	same := "http://127.0.0.1:5244/p/a.jpg"
+	if got := keep.Absolute(same); got != same {
+		t.Fatalf("Absolute on a loopback site = %q, want %q", got, same)
+	}
+	cdn := "https://cdn.example/a.jpg"
+	if got := c.Absolute(cdn); got != cdn {
+		t.Fatalf("Absolute CDN = %q, want %q", got, cdn)
 	}
 }
 

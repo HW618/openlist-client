@@ -8,7 +8,7 @@ A lightweight, cross-platform client for [OpenList](https://github.com/OpenListT
 
 ## Features
 
-Several servers (each with its own folders and download settings, plus a quick `+ Add site` button beside the switcher and at the top of the site-switcher panel), browsing with breadcrumbs and a parent-folder back button, sorting, list and grid views, search below the folder or through the whole server, selection with batch move and delete, a floating menu for new folders and files, upload and download queues (all downloads and uploads run in the Go transfer engine with HTTP `Range` `.part` resume and automatic failure/stall retry; Android keeps transfers alive in the background through a `dataSync` foreground service and shows them in a single silent OpenList notification, iOS uses Live Activities, desktops show icon progress bars and a system tray icon with menu and close-to-tray background running plus active-transfer quit confirmation, and the Transfers page shows a dismissible transfer summary/progress notice), offline downloads with their progress, system notifications when transfers or offline tasks finish or fail (with a Settings toggle, collapsing many alerts into a summary; the app asks for permission on first launch), file preview (the back button, Escape, and Android's back gesture all return to the file list), automatic sign-in again when a login expires (sites added with an account keep the username and password in the secure store), and permission checks with guidance.
+Several servers (each with its own folders and download settings, plus a quick `+ Add site` button beside the switcher and at the top of the site-switcher panel), browsing with breadcrumbs and a parent-folder back button, sorting, list and grid views, search below the folder or through the whole server, selection with batch move and delete, a floating menu for new folders and files, upload and download queues (all downloads and uploads run in the Go transfer engine with HTTP `Range` `.part` resume and automatic failure/stall retry; Android keeps transfers alive in the background through a `dataSync` foreground service and shows them in a single silent OpenList notification, iOS uses Live Activities, desktops show icon progress bars and a system tray icon with menu and close-to-tray background running plus active-transfer quit confirmation, and the Transfers page shows a dismissible transfer summary/progress notice), offline downloads with their progress (the open folder listing updates when one finishes), system notifications when transfers or offline tasks finish or fail (with a Settings toggle, collapsing many alerts into a summary; the app asks for permission on first launch), file preview (the back button, Escape, and Android's back gesture all return to the file list; from a folder, Android back goes up a level; from Transfers or Settings, Android back returns to Files), automatic sign-in again when a login expires (sites added with an account keep the username and password in the secure store), the last folder listing shown from the local cache while the app reconnects, and permission checks with guidance.
 
 ## Signing in and where logins are kept
 
@@ -22,7 +22,7 @@ A login stays across restarts and is only deleted when you press **Sign out** on
 | Android | AES-GCM with a key in the Android Keystore |
 | Web | Memory only: you sign in again after a reload, so there is no automatic sign-in |
 
-Tokens and saved accounts are only sent to the server's own host, and not over plain `http` when the server is reached over `https`. The app ID (`io.github.hw618.openlistclient` in `nsgo.yaml`) is also the secure-store service name; tokens kept under the previous ID `dev.nsgo.openlistclient` are copied into the new service on launch (desktop keychains). Changing the Android package name installs as a separate app, so those tokens cannot move with it.
+Tokens and saved accounts are only sent to the server's own host, and not over plain `http` when the server is reached over `https`. A LAN or emulator OpenList server may be reached over plain HTTP; the Android package allows that so previews and media can load. If the server hands out a loopback address such as `127.0.0.1` for a file, the app rewrites it to the host you added. The app ID (`io.github.hw618.openlistclient` in `nsgo.yaml`) is also the secure-store service name; tokens kept under the previous ID `dev.nsgo.openlistclient` are copied into the new service on launch (desktop keychains). Changing the Android package name installs as a separate app, so those tokens cannot move with it.
 
 ## Downloads and background transfers
 
@@ -56,7 +56,7 @@ Keep the prototype in step with the app when the UI changes; its header says whi
 
 ## Develop
 
-Needs Go 1.27.3 or later (Xcode for Apple targets).
+Needs Go 1.27.5 or later (Xcode for Apple targets).
 
 ```sh
 go tool nsgo doctor        # which targets this machine can build and run
@@ -65,6 +65,7 @@ go tool nsgo test          # headless tests
 go tool nsgo check         # vet
 go tool nsgo build         # package every target in nsgo.yaml into dist/
 go tool nsgo build -target macos_arm64   # one target; add -installers=false to skip the dmg
+go tool nsgo build -target macos_arm64 -sign -   # ad-hoc sign a macOS package when no identity is set
 ```
 
 Run the `go tool nsgo` commands rather than `go build` or `go test` directly: they type-check, generate the locale catalogs and vet every target.

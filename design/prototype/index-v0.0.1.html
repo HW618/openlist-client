@@ -4,6 +4,7 @@
 
   对应关系（左：原型，右：代码）
     Files 标签 / 面包屑 / 排序 / 视图切换 ... src/app/files.go
+    启动时先显示上次保存在本机的文件夹，再在后台重连并刷新 ... src/app/state.go · src/app/files.go
     Transfers 标签 / 离线下载区块 .......... src/app/transfers.go · src/app/offline.go（离线区块仅管理员可见）
     Settings 标签 / 站点列表（默认只显示当前站点，右侧箭头展开，最高 320 滚动） ... src/app/settings.go
     Settings · 站点状态与路径显示（状态支持换行；目录路径独立一行完整展示） .......... src/app/settings.go
@@ -3545,7 +3546,7 @@
           <div class="form-field">
             <label for="inpNewFolder">文件夹名称 *</label>
             <input id="inpNewFolder" class="form-input" type="text" placeholder="例如：项目归档" />
-            <span class="form-error" id="errNewFolder" hidden>文件夹名称不能为空</span>
+            <span class="form-error" id="errNewFolder" hidden>请输入不含 / 或 \ 的文件夹名称</span>
           </div>
 `, `
             <button type="button" class="btn-secondary" id="btnCancelSheet" style="flex:1">取消</button>
@@ -3558,7 +3559,7 @@
           <div class="form-field">
             <label for="inpNewFileName">文件名称 *</label>
             <input id="inpNewFileName" class="form-input" type="text" placeholder="例如：notes.md 或 config.txt" />
-            <span class="form-error" id="errNewFileName" hidden>文件名称不能为空</span>
+            <span class="form-error" id="errNewFileName" hidden>请输入不含 / 或 \ 的文件名称</span>
           </div>
           <div class="form-field">
             <label for="inpNewFileBody">初始内容（可选）</label>
@@ -4876,7 +4877,7 @@
               <div class="form-field">
                 <label for="inpRename">新名称 *</label>
                 <input id="inpRename" class="form-input" type="text" value="${escapeHtml(node.name)}" />
-                <span class="form-error" id="errRename" hidden>名称不能为空</span>
+                <span class="form-error" id="errRename" hidden>请输入不含 / 或 \ 的名称</span>
               </div>
 `, `
                 <button type="button" class="btn-secondary" id="btnCancelRename" style="flex:1">取消</button>

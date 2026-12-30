@@ -94,6 +94,12 @@ type listResult struct {
 	Provider string
 }
 
+// diskDirCache is the folder listing kept on disk between launches.
+type diskDirCache struct {
+	Order   []string
+	Folders map[string]listResult
+}
+
 // listReq says which folder to read, with the client to read it.
 type listReq struct {
 	Client *openlist.Client
@@ -128,6 +134,7 @@ const searchBudget = 20 * time.Second
 type previewData struct {
 	Object openlist.Object
 	Text   string
+	Image  []byte
 	Large  bool
 }
 
@@ -227,20 +234,24 @@ type App struct {
 	taskStore  *core.Persisted[[]transfer.Task]
 
 	// The Files page.
-	path       *core.Signal[string]
-	view       *core.Signal[store.ViewMode]
-	sortKey    *core.Signal[store.SortKey]
-	sortDesc   *core.Signal[bool]
-	query      *core.Signal[string]
-	global     *core.Signal[bool]
-	globalText *core.Signal[string]
-	stopQuery  func() bool
-	selecting  *core.Signal[bool]
-	selected   *core.Signal[map[string]bool]
-	listing    *core.Resource[listResult]
-	found      *core.Resource[searchHits]
-	partial    *core.Signal[*searchHits]
-	items      *core.Memo[[]browse.Item]
+	path         *core.Signal[string]
+	view         *core.Signal[store.ViewMode]
+	sortKey      *core.Signal[store.SortKey]
+	sortDesc     *core.Signal[bool]
+	query        *core.Signal[string]
+	global       *core.Signal[bool]
+	globalText   *core.Signal[string]
+	stopQuery    func() bool
+	selecting    *core.Signal[bool]
+	selected     *core.Signal[map[string]bool]
+	listing      *core.Resource[listResult]
+	refreshToast bool
+	found        *core.Resource[searchHits]
+	partial      *core.Signal[*searchHits]
+	items        *core.Memo[[]browse.Item]
+	// listEpoch remounts the Android file list after the Files tab was hidden;
+	// a kept-alive virtualized list otherwise comes back with its rows scrambled.
+	listEpoch *core.Signal[int]
 
 	// Panels.
 	sheet      *core.Signal[sheetState]
@@ -349,6 +360,7 @@ type App struct {
 	status       *core.Signal[map[string]siteStatus]
 	sitesOpen    *core.Signal[bool]
 	cacheVersion *core.Signal[int]
+	cacheStore   *core.Persisted[diskDirCache]
 
 	mu         sync.Mutex
 	clients    map[string]*openlist.Client
@@ -388,6 +400,8 @@ func newApp(cx *core.Scope, secrets store.Secrets) *App {
 	a.idStore = core.NewPersisted(cx, "currentSite", "", core.PersistOptions{Version: 1})
 	a.prefStore = core.NewPersisted(cx, "prefs", store.DefaultPrefs(), core.PersistOptions{Version: 1})
 	a.taskStore = core.NewPersisted[[]transfer.Task](cx, "transfers", nil, core.PersistOptions{Version: 1})
+	a.cacheStore = core.NewPersisted(cx, "dirCache", diskDirCache{}, core.PersistOptions{Version: 1})
+	a.loadCache()
 
 	sites := slices.Clone(a.sitesStore.Get())
 	sitesRelocated := false
@@ -429,6 +443,7 @@ func newApp(cx *core.Scope, secrets store.Secrets) *App {
 	a.query = core.NewSignal(cx, "")
 	a.global = core.NewSignal(cx, false)
 	a.globalText = core.NewSignal(cx, "")
+	a.listEpoch = core.NewSignal(cx, 0)
 	a.selecting = core.NewSignal(cx, false)
 	a.selected = sigAlways(cx, map[string]bool{})
 
@@ -545,7 +560,7 @@ func (a *App) buildResources() {
 			return listReq{Client: c, Dir: a.path.Get()}, true
 		},
 		func(ctx context.Context, r listReq, info core.ResourceInfo) (listResult, error) {
-			return a.fetchDir(ctx, r, info.Refetching)
+			return a.fetchDir(ctx, r, info.Refetching, true)
 		})
 	a.partial = core.NewSignal[*searchHits](cx, nil)
 	a.found = core.NewResource(cx,
@@ -612,7 +627,7 @@ func (a *App) buildResources() {
 			return listReq{Client: c, Dir: a.pickPath.Get()}, true
 		},
 		func(ctx context.Context, r listReq, _ core.ResourceInfo) (listResult, error) {
-			return a.fetchDir(ctx, r, false)
+			return a.fetchDir(ctx, r, false, false)
 		})
 	a.tools = core.NewResource(cx,
 		func() (*openlist.Client, bool) {
@@ -627,9 +642,14 @@ func (a *App) buildResources() {
 const maxDirCache = 128
 
 // fetchDir reads a folder, keeping what it read for the next visit.
-func (a *App) fetchDir(ctx context.Context, r listReq, refresh bool) (listResult, error) {
+// announce is set for the Files page listing, so a picker read cannot
+// swallow or finish a refresh the user asked for there.
+func (a *App) fetchDir(ctx context.Context, r listReq, refresh, announce bool) (listResult, error) {
 	l, err := r.Client.List(ctx, r.Dir, refresh)
 	if err != nil {
+		if announce {
+			a.cx.Post(func() { a.finishRefresh(err) })
+		}
 		return listResult{}, err
 	}
 	res := listResult{Dir: r.Dir, Provider: l.Provider, Items: make([]browse.Item, len(l.Entries))}
@@ -648,18 +668,85 @@ func (a *App) fetchDir(ctx context.Context, r listReq, refresh bool) (listResult
 	}
 	a.cache[key] = res
 	a.mu.Unlock()
+	a.cx.Post(func() {
+		a.saveCache()
+		if announce {
+			a.finishRefresh(nil)
+		}
+	})
 	return res, nil
+}
+
+// finishRefresh says how a refresh the user asked for ended.
+func (a *App) finishRefresh(err error) {
+	if !a.refreshToast {
+		return
+	}
+	a.refreshToast = false
+	if err != nil {
+		a.fail(err)
+		return
+	}
+	a.toast(locales.ToastRefreshed(a.cx))
+}
+
+// loadCache puts the folders kept from the last run into memory, so the
+// Files page can show them before the secure store or the server answers.
+func (a *App) loadCache() {
+	saved := a.cacheStore.GetUntracked()
+	if len(saved.Folders) == 0 {
+		return
+	}
+	a.cache = make(map[string]listResult, len(saved.Folders))
+	order := saved.Order
+	if len(order) == 0 {
+		order = make([]string, 0, len(saved.Folders))
+		for key := range saved.Folders {
+			order = append(order, key)
+		}
+	}
+	a.cacheOrder = make([]string, 0, min(len(order), maxDirCache))
+	for _, key := range order {
+		res, ok := saved.Folders[key]
+		if !ok {
+			continue
+		}
+		if len(a.cacheOrder) >= maxDirCache {
+			break
+		}
+		res.Items = slices.Clone(res.Items)
+		a.cache[key] = res
+		a.cacheOrder = append(a.cacheOrder, key)
+	}
+}
+
+// saveCache writes the folders now in memory.
+func (a *App) saveCache() {
+	if a.cacheStore == nil {
+		return
+	}
+	_ = a.cacheStore.Set(a.snapshotCache())
+}
+
+func (a *App) snapshotCache() diskDirCache {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	folders := make(map[string]listResult, len(a.cache))
+	for key, res := range a.cache {
+		folders[key] = res
+	}
+	return diskDirCache{Order: slices.Clone(a.cacheOrder), Folders: folders}
 }
 
 // cached is what the last read of dir on the current site found.
 func (a *App) cached(dir string) (listResult, bool) {
-	c := a.client()
-	if c == nil {
+	s, ok := a.site()
+	if !ok {
 		return listResult{}, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	r, ok := a.cache[c.BaseURL+"|"+dir]
+	r, ok := a.cache[s.URL+"|"+dir]
 	return r, ok
 }
 
@@ -680,8 +767,35 @@ func (a *App) clearCache() {
 	a.cache = map[string]listResult{}
 	a.cacheOrder = nil
 	a.mu.Unlock()
+	a.saveCache()
 	a.cacheVersion.Update(func(n int) int { return n + 1 })
 	a.listing.Refetch()
+}
+
+// forgetSiteCache drops the folders kept for one site.
+func (a *App) forgetSiteCache(siteURL string) {
+	if siteURL == "" {
+		return
+	}
+	prefix := siteURL + "|"
+	a.mu.Lock()
+	keptOrder := make([]string, 0, len(a.cacheOrder))
+	for _, k := range a.cacheOrder {
+		if strings.HasPrefix(k, prefix) {
+			delete(a.cache, k)
+			continue
+		}
+		keptOrder = append(keptOrder, k)
+	}
+	for k := range a.cache {
+		if strings.HasPrefix(k, prefix) {
+			delete(a.cache, k)
+		}
+	}
+	a.cacheOrder = keptOrder
+	a.mu.Unlock()
+	a.saveCache()
+	a.cacheVersion.Update(func(n int) int { return n + 1 })
 }
 
 // currentItems are the items of the folder the Files page shows: what was
@@ -921,20 +1035,7 @@ func (a *App) removeSite(id string) {
 		}
 	}
 	a.syncTasks()
-	if removedURL != "" {
-		prefix := removedURL + "|"
-		a.mu.Lock()
-		keptOrder := a.cacheOrder[:0]
-		for _, k := range a.cacheOrder {
-			if strings.HasPrefix(k, prefix) {
-				delete(a.cache, k)
-			} else {
-				keptOrder = append(keptOrder, k)
-			}
-		}
-		a.cacheOrder = keptOrder
-		a.mu.Unlock()
-	}
+	a.forgetSiteCache(removedURL)
 	a.logins.Update(func(n int) int { return n + 1 })
 	a.cx.Batch(func() {
 		stMap := maps_status_clone(a.status.GetUntracked())
@@ -974,6 +1075,35 @@ func (a *App) goTo(dir string) {
 
 // goUp opens the folder above.
 func (a *App) goUp() { a.goTo(openlist.Parent(a.path.GetUntracked())) }
+
+// handleBack is Android's back button and gesture, and Escape, when no
+// preview or panel has already taken it: close the floating menu, leave
+// selection, return to Files from another tab, leave search, then go to
+// the parent folder.
+func (a *App) handleBack() bool {
+	if a.fabOpen.GetUntracked() {
+		a.fabOpen.Set(false)
+		return true
+	}
+	if a.selecting.GetUntracked() {
+		a.endSelect()
+		return true
+	}
+	if a.tab.GetUntracked() != tabFiles {
+		a.selectTab(tabFiles)
+		return true
+	}
+	if strings.TrimSpace(a.query.GetUntracked()) != "" {
+		a.query.Set("")
+		a.commitGlobal()
+		return true
+	}
+	if a.path.GetUntracked() != "/" {
+		a.goUp()
+		return true
+	}
+	return false
+}
 
 // ---- selection ----
 
@@ -1055,7 +1185,7 @@ func (a *App) fail(err error) {
 		a.raise([]accessIssue{{Kind: p.Kind, Detail: p.Detail, Target: a.issueTarget(p.Kind)}})
 		return
 	}
-	a.toast(locales.ToastError(a.cx, errText(err)))
+	a.toast(locales.ToastError(a.cx, a.errText(err)))
 }
 
 // issueTarget is what a problem of a kind is about, as far as the current
@@ -1076,13 +1206,48 @@ func (a *App) issueTarget(k access.Kind) string {
 }
 
 // errText is an error in the words to show: the server's message when it
-// gave one.
-func errText(err error) string {
+// gave one, and a short sentence when the server could not be reached.
+func errText(cx *core.Scope, err error) string {
+	if err == nil {
+		return ""
+	}
 	var api *openlist.APIError
 	if errors.As(err, &api) && api.Message != "" {
 		return api.Message
 	}
+	if unreachable(err) {
+		if cx != nil {
+			return locales.Unreachable(cx)
+		}
+		return "Could not reach the server"
+	}
 	return err.Error()
+}
+
+func (a *App) errText(err error) string { return errText(a.cx, err) }
+
+func unreachable(err error) bool {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	msg := strings.ToLower(err.Error())
+	for _, part := range []string{
+		"connection refused",
+		"connection reset",
+		"network is unreachable",
+		"no such host",
+		"i/o timeout",
+		"client.timeout",
+		"tls handshake timeout",
+		"no route to host",
+	} {
+		if strings.Contains(msg, part) {
+			return true
+		}
+	}
+	var netErr interface{ Timeout() bool }
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // goPost runs work off the engine's goroutine and hands its result to done

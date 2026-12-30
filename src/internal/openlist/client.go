@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -351,6 +352,13 @@ func (c *Client) List(ctx context.Context, dir string, refresh bool) (Listing, e
 		Provider string  `json:"provider"`
 	}
 	err := c.call(ctx, http.MethodPost, "/api/fs/list", map[string]any{"path": Clean(dir), "page": 1, "per_page": 0, "refresh": refresh}, &out)
+	if err == nil {
+		for i := range out.Content {
+			if out.Content[i].Thumb != "" {
+				out.Content[i].Thumb = c.Absolute(out.Content[i].Thumb)
+			}
+		}
+	}
 	return Listing{Entries: out.Content, Provider: out.Provider, Total: out.Total}, err
 }
 
@@ -399,11 +407,44 @@ func (c *Client) Absolute(u string) string {
 			if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
 				return ""
 			}
-			return u
+			return c.rewriteLoopback(parsed)
 		}
 		u = "/" + u
 	}
 	return c.URL(u)
+}
+
+// rewriteLoopback points a loopback content address at this client's host
+// when the site itself is not loopback. OpenList often builds raw_url from
+// site_url, and 127.0.0.1 on a phone or emulator is the device, not the
+// server the user added.
+func (c *Client) rewriteLoopback(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	base, err := url.Parse(c.BaseURL)
+	if err != nil || base.Host == "" || !loopbackHost(u.Host) || loopbackHost(base.Host) {
+		return u.String()
+	}
+	out := *u
+	if base.Scheme != "" {
+		out.Scheme = base.Scheme
+	}
+	out.Host = base.Host
+	return out.String()
+}
+
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // DirectLink is the address /d serves the file at p from; sign is the

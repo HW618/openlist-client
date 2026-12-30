@@ -182,7 +182,7 @@ func (a *App) fabItem(cx *core.Scope, e fabEntry, width float32, left bool) core
 			}
 			return core.Style{Background: th.Background(), BorderColor: th.Border()}
 		},
-		Children: []core.Node{ui.Icon(e.icon, 20, func() core.Color {
+		Children: []core.Node{glyph(e.icon, 20, func() core.Color {
 			if on() {
 				return th.OnAccent()
 			}

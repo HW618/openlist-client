@@ -393,9 +393,9 @@ func (a *App) secretsFailed(err error) {
 				a.raise([]accessIssue{{Kind: access.Keychain, Detail: err.Error()}})
 			}
 		default:
-			a.toast(locales.ToastError(a.cx, errText(err)))
+			a.toast(locales.ToastError(a.cx, a.errText(err)))
 		}
 		return
 	}
-	a.toast(locales.ToastError(a.cx, errText(err)))
+	a.toast(locales.ToastError(a.cx, a.errText(err)))
 }

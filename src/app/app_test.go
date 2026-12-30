@@ -18,6 +18,8 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 
+	"github.com/HW618/openlist-client/src/internal/browse"
+	"github.com/HW618/openlist-client/src/internal/openlist"
 	"github.com/HW618/openlist-client/src/internal/store"
 )
 
@@ -29,11 +31,15 @@ func TestMain(m *testing.M) {
 // fakeServer is an OpenList server with a tree of folders in memory.
 type fakeServer struct {
 	*httptest.Server
-	mu         sync.Mutex
-	tree       map[string][]fakeEntry
-	logs       []string
-	taskReads  int           // GETs of the admin-only task list
-	loginDelay time.Duration // slows sign-ins down, so requests can pile up
+	mu            sync.Mutex
+	tree          map[string][]fakeEntry
+	logs          []string
+	taskReads     int              // GETs of the admin-only task list
+	offlineUndone []map[string]any // admin unfinished offline tasks; defaults when nil
+	offlineDone   []map[string]any // admin finished offline tasks; defaults when nil
+	loginDelay    time.Duration    // slows sign-ins down, so requests can pile up
+	listDelay     time.Duration    // slows folder reads, so startup can be timed
+	failList      bool             // makes folder reads fail, for refresh errors
 }
 
 type fakeEntry struct {
@@ -72,6 +78,15 @@ func newFakeServer(t *testing.T) *fakeServer {
 	mux.HandleFunc("/api/fs/list", func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ Path string }
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.mu.Lock()
+		delay := f.listDelay
+		fail := f.failList
+		f.mu.Unlock()
+		time.Sleep(delay)
+		if fail {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "disk is offline"})
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		items := f.tree[req.Path]
@@ -160,10 +175,18 @@ func newFakeServer(t *testing.T) *fakeServer {
 		var data any = []any{}
 		switch r.URL.Path {
 		case "/api/admin/task/offline_download/undone":
-			data = []map[string]any{{"id": "a", "name": "download a.iso to (/Media)", "state": 1, "status": "[aria2]: downloading", "progress": 42.5}}
+			if f.offlineUndone != nil {
+				data = f.offlineUndone
+			} else {
+				data = []map[string]any{{"id": "a", "name": "download a.iso to (/Media)", "state": 1, "status": "[aria2]: downloading", "progress": 42.5}}
+			}
 		case "/api/admin/task/offline_download/done":
-			data = []map[string]any{{"id": "b", "name": "download b.iso to (/Media)", "state": 7, "error": "disk is full", "progress": 10},
-				{"id": "c", "name": "download c.iso to (/Media)", "state": 2, "progress": 100}}
+			if f.offlineDone != nil {
+				data = f.offlineDone
+			} else {
+				data = []map[string]any{{"id": "b", "name": "download b.iso to (/Media)", "state": 7, "error": "disk is full", "progress": 10},
+					{"id": "c", "name": "download c.iso to (/Media)", "state": 2, "progress": 100}}
+			}
 		}
 		if r.Method == http.MethodPost {
 			f.logs = append(f.logs, "task "+path.Base(r.URL.Path)+" "+r.URL.Query().Get("tid"))
@@ -219,6 +242,22 @@ func seed(url string) nsgotest.Option { return seedIn(url, "") }
 func seedIn(url, localDir string) nsgotest.Option {
 	sites, _ := json.Marshal(map[string]any{"version": 1, "value": []store.Site{{ID: "s1", Name: "Home", URL: url, Settings: store.SiteSettings{LocalDir: localDir}}}})
 	return nsgotest.Storage(map[string]string{"sites": string(sites), "currentSite": `{"version":1,"value":"s1"}`})
+}
+
+// seedCachedRoot is seed with the last root listing already on disk.
+func seedCachedRoot(url string) nsgotest.Option {
+	sites, _ := json.Marshal(map[string]any{"version": 1, "value": []store.Site{{ID: "s1", Name: "Home", URL: url}}})
+	cache, _ := json.Marshal(map[string]any{"version": 1, "value": map[string]any{
+		"Order": []string{url + "|/"},
+		"Folders": map[string]any{url + "|/": map[string]any{
+			"Dir": "/", "Provider": "Local",
+			"Items": []map[string]any{
+				{"Name": "Docs", "Path": "/Docs", "IsDir": true},
+				{"Name": "Media", "Path": "/Media", "IsDir": true},
+			},
+		}},
+	}})
+	return nsgotest.Storage(map[string]string{"sites": string(sites), "currentSite": `{"version":1,"value":"s1"}`, "dirCache": string(cache)})
 }
 
 func start(t *testing.T, opts ...nsgotest.Option) *nsgotest.App {
@@ -919,7 +958,7 @@ func TestMkdirRejectsPathTraversal(t *testing.T) {
 	app.Press("role:button New folder")
 	app.Type("id:mkdir-input", "../escape")
 	app.Press("id:mkdir-confirm")
-	app.WaitFor("text:Enter a folder name", time.Second)
+	app.WaitFor("text:Enter a folder name without / or \\", time.Second)
 	if got := srv.log(); len(got) != 0 {
 		t.Fatalf("expected no server mkdir call, got %v", got)
 	}
@@ -1353,5 +1392,304 @@ func TestFailedReloginWaitsBeforeTryingAgain(t *testing.T) {
 	}
 	if n := strings.Count(strings.Join(srv.log(), "\n"), "login alice"); n != 1 {
 		t.Fatalf("the app signed in %d times after a failed sign-in, want 1", n)
+	}
+}
+
+func timeUntil(t *testing.T, app *nsgotest.App, sel string, limit time.Duration) time.Duration {
+	t.Helper()
+	start := time.Now()
+	app.WaitFor(sel, limit)
+	return time.Since(start)
+}
+
+func TestStartupWaitsForTheFolderRead(t *testing.T) {
+	const delay = 600 * time.Millisecond
+	srv := newFakeServer(t)
+	srv.listDelay = delay
+	app := start(t, seed(srv.URL))
+	took := timeUntil(t, app, "id:file-Docs", 3*time.Second)
+	t.Logf("cold start with a %s folder read showed Docs in %s", delay, took)
+	if took < delay-50*time.Millisecond {
+		t.Fatalf("Docs appeared in %s, before the delayed folder read finished", took)
+	}
+}
+
+func TestStartupWaitsForTheSecureStore(t *testing.T) {
+	const delay = 600 * time.Millisecond
+	srv := newFakeServer(t)
+	b := newFakeSecrets(map[string]string{"s1": "good"})
+	b.gate = make(chan struct{})
+	go func() {
+		time.Sleep(delay)
+		close(b.gate)
+	}()
+	app := startWith(t, newVault(b, nil), seed(srv.URL))
+	took := timeUntil(t, app, "id:file-Docs", 3*time.Second)
+	t.Logf("start with a %s secure-store read showed Docs in %s", delay, took)
+	if took < delay-50*time.Millisecond {
+		t.Fatalf("Docs appeared in %s, before the secure store answered", took)
+	}
+}
+
+func TestSavedFolderShowsBeforeTheFolderRead(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.listDelay = 600 * time.Millisecond
+	app := start(t, seedCachedRoot(srv.URL))
+	took := timeUntil(t, app, "id:file-Docs", time.Second)
+	t.Logf("restart with a saved folder and a 600ms read showed Docs in %s", took)
+	if took >= 400*time.Millisecond {
+		t.Fatalf("Docs waited %s for the folder read, want the saved listing first", took)
+	}
+}
+
+func TestSavedFolderShowsBeforeTheSecureStore(t *testing.T) {
+	srv := newFakeServer(t)
+	b := newFakeSecrets(map[string]string{"s1": "good"})
+	b.gate = make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-b.gate:
+		default:
+			close(b.gate)
+		}
+	})
+	app := startWith(t, newVault(b, nil), seedCachedRoot(srv.URL))
+	took := timeUntil(t, app, "id:file-Docs", time.Second)
+	t.Logf("restart with a saved folder and a blocked secure store showed Docs in %s", took)
+	if took >= 400*time.Millisecond {
+		t.Fatalf("Docs waited %s for the secure store, want the saved listing first", took)
+	}
+}
+
+func TestFolderReadIsKeptForTheNextStart(t *testing.T) {
+	srv := newFakeServer(t)
+	app, state := startWithApp(t, &store.MemorySecrets{}, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.WaitUntil(time.Second, func() bool {
+		saved := state.cacheStore.GetUntracked()
+		_, ok := saved.Folders[srv.URL+"|/"]
+		return ok
+	})
+}
+
+func TestVaultWaitWithoutCacheShowsLoading(t *testing.T) {
+	srv := newFakeServer(t)
+	b := newFakeSecrets(map[string]string{"s1": "good"})
+	b.gate = make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-b.gate:
+		default:
+			close(b.gate)
+		}
+	})
+	app := startWith(t, newVault(b, nil), seed(srv.URL))
+	app.WaitUntil(time.Second, func() bool {
+		for _, s := range app.Texts() {
+			if s == "Loading..." {
+				return true
+			}
+		}
+		return false
+	})
+	for _, s := range app.Texts() {
+		if s == "Docs" {
+			t.Fatal("the folder was shown before the store answered")
+		}
+	}
+}
+
+func TestBackGoesToTheParentFolder(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:file-Docs")
+	app.WaitFor("id:file-notes.txt", 2*time.Second)
+	app.Back()
+	app.WaitFor("id:file-Docs", 2*time.Second)
+}
+
+func TestRefreshFailureIsNotCalledARefresh(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	srv.mu.Lock()
+	srv.failList = true
+	srv.mu.Unlock()
+	app.Press("id:fab")
+	app.WaitFor("text:Refresh folder", time.Second)
+	app.Press("text:Refresh folder")
+	app.WaitFor("text:disk is offline", 3*time.Second)
+	for _, s := range app.Texts() {
+		if s == "Folder refreshed" {
+			t.Fatal("a failed refresh was announced as a success")
+		}
+	}
+}
+
+func TestFetchPreviewReadsImageBytes(t *testing.T) {
+	srv := newFakeServer(t)
+	d, err := fetchPreview(context.Background(), previewReq{
+		Client: &openlist.Client{BaseURL: srv.URL},
+		Item:   browse.Item{Name: "photo.jpg", Path: "/Docs/photo.jpg"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(d.Image) != "hello, world" {
+		t.Fatalf("preview image bytes = %q, want the file body", d.Image)
+	}
+}
+
+func TestErrTextHidesDialErrors(t *testing.T) {
+	err := errors.New(`Post "http://10.0.2.2:5244/api/fs/mkdir": dial tcp 10.0.2.2:5244: connect: connection refused`)
+	if got := errText(nil, err); got != "Could not reach the server" {
+		t.Fatalf("errText = %q", got)
+	}
+}
+
+func TestBackFromSettingsReturnsToFiles(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:tab-settings")
+	app.WaitFor("text:Sites and settings", time.Second)
+	app.Back()
+	app.WaitFor("id:file-Docs", 2*time.Second)
+}
+
+func TestNewFileRejectsSlashInTheName(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:fab")
+	app.Press("role:button New file")
+	app.Type("id:newfile-name", "a/b.txt")
+	app.Press("id:newfile-confirm")
+	app.WaitFor(`text:Enter a file name without / or \`, time.Second)
+}
+
+func TestSiteAuthHeadersStayOnTheSiteHost(t *testing.T) {
+	base := "https://pan.example.com"
+	if got := siteAuthHeaders(base, base+"/p/a.mp4", "tok"); got["Authorization"] != "tok" {
+		t.Fatalf("same host headers = %v", got)
+	}
+	if got := siteAuthHeaders(base, "https://cdn.example/a.mp4", "tok"); got != nil {
+		t.Fatalf("CDN headers = %v, want none", got)
+	}
+	if got := siteAuthHeaders(base, "http://pan.example.com/p/a.mp4", "tok"); got != nil {
+		t.Fatalf("http downgrade headers = %v, want none", got)
+	}
+}
+
+func TestFileListKeepsOrderAfterLeavingTab(t *testing.T) {
+	srv := newFakeServer(t)
+	app := start(t, seed(srv.URL))
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.WaitFor("id:file-Media", time.Second)
+	before := listedNames(app.Texts(), "Docs", "Media")
+	if !slices.Equal(before, []string{"Docs", "Media"}) {
+		t.Fatalf("root order = %v, want Docs then Media", before)
+	}
+	app.Press("id:tab-settings")
+	app.WaitFor("text:Sites and settings", time.Second)
+	app.Press("id:tab-files")
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	after := listedNames(app.Texts(), "Docs", "Media")
+	if !slices.Equal(after, before) {
+		t.Fatalf("root order after leaving Files = %v, want %v", after, before)
+	}
+}
+
+func listedNames(texts []string, names ...string) []string {
+	want := map[string]bool{}
+	for _, n := range names {
+		want[n] = true
+	}
+	var got []string
+	for _, s := range texts {
+		if want[s] {
+			got = append(got, s)
+		}
+	}
+	return got
+}
+
+func TestOfflineSuccessRefreshesCurrentFolder(t *testing.T) {
+	srv := newFakeServer(t)
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, seed(srv.URL))
+	app.WaitFor("id:file-Media", 2*time.Second)
+	app.Press("id:file-Media")
+	app.WaitFor("id:file-movie.mp4", 2*time.Second)
+	app.WaitUntil(3*time.Second, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.taskReads >= 1
+	})
+	srv.mu.Lock()
+	srv.offlineUndone = []map[string]any{}
+	srv.offlineDone = []map[string]any{
+		{"id": "a", "name": "download a.iso to (/Media)", "state": 2, "progress": 100},
+		{"id": "b", "name": "download b.iso to (/Media)", "state": 7, "error": "disk is full", "progress": 10},
+		{"id": "c", "name": "download c.iso to (/Media)", "state": 2, "progress": 100},
+	}
+	srv.tree["/Media"] = append(srv.tree["/Media"], fakeEntry{Name: "landed.iso", Size: 9})
+	srv.mu.Unlock()
+	app.WaitFor("id:file-landed.iso", 8*time.Second)
+}
+
+func TestTransferBannerCountsLocalTransfersOnly(t *testing.T) {
+	srv := newFakeServer(t)
+	dir := t.TempDir()
+	prefs, _ := json.Marshal(map[string]any{"version": 1, "value": store.Prefs{
+		View: store.ViewList, Sort: store.SortName,
+		Notifications: store.NotifyPrefs{Set: true, Master: true, Asked: true, Requested: true},
+	}})
+	sites, _ := json.Marshal(map[string]any{"version": 1, "value": []store.Site{
+		{ID: "s1", Name: "Home", URL: srv.URL, Settings: store.SiteSettings{LocalDir: dir}},
+	}})
+	secrets := &store.MemorySecrets{}
+	_ = secrets.Set("s1", "admin")
+	app := startWith(t, secrets, nsgotest.Storage(map[string]string{
+		"sites": string(sites), "currentSite": `{"version":1,"value":"s1"}`, "prefs": string(prefs),
+	}))
+	app.NotificationPermission = core.NotificationsGranted
+	app.WaitFor("id:file-Docs", 2*time.Second)
+	app.Press("id:file-Docs")
+	app.WaitFor("id:file-notes.txt", 2*time.Second)
+	app.LongPress("id:file-notes.txt")
+	app.Press("id:batch-download")
+	app.WaitUntil(5*time.Second, func() bool {
+		b, err := os.ReadFile(filepath.Join(dir, "notes.txt"))
+		return err == nil && string(b) == "hello, world"
+	})
+	app.WaitUntil(3*time.Second, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.taskReads >= 1
+	})
+	srv.mu.Lock()
+	srv.offlineUndone = []map[string]any{}
+	srv.offlineDone = []map[string]any{
+		{"id": "a", "name": "download a.iso to (/Media)", "state": 2, "progress": 100},
+		{"id": "b", "name": "download b.iso to (/Media)", "state": 7, "error": "disk is full", "progress": 10},
+		{"id": "c", "name": "download c.iso to (/Media)", "state": 2, "progress": 100},
+	}
+	srv.mu.Unlock()
+	app.WaitUntil(8*time.Second, func() bool {
+		for _, n := range app.Notifications {
+			if strings.Contains(n.Title, "a.iso") {
+				return true
+			}
+		}
+		return false
+	})
+	app.Press("id:tab-transfers")
+	app.WaitFor("id:transfer-banner", 2*time.Second)
+	app.WaitFor("text:1 task completed", time.Second)
+	if app.Exists("text:2 tasks completed") {
+		t.Fatal("transfer banner counted an offline task")
 	}
 }

@@ -27,12 +27,11 @@ func byParent(items []browse.Item) map[string][]string {
 	return m
 }
 
-// refresh reads the folder again.
+// refresh reads the folder again. When announce is set, the result is said
+// only after the read finishes, so a failed refresh is not called a success.
 func (a *App) refresh(announce bool) {
+	a.refreshToast = announce
 	a.listing.Refetch()
-	if announce {
-		a.toast(locales.ToastRefreshed(a.cx))
-	}
 }
 
 func validEntryName(name string) bool {
@@ -426,7 +425,7 @@ func (a *App) addOffline(urls []string, tool, dir string) {
 			a.closeSheet()
 		})
 		a.toast(locales.ToastOfflineAdded(a.cx, dir))
-		a.refreshOffline()
+		a.pollOffline()
 	})
 }
 
@@ -485,7 +484,7 @@ func (a *App) testSite(s store.Site) {
 			st.Auth = authNeedLogin
 			a.toast(locales.ToastSiteNeedLogin(a.cx, name))
 		default:
-			st = siteStatus{Failed: true, Err: errText(err)}
+			st = siteStatus{Failed: true, Err: a.errText(err)}
 			a.toast(locales.ToastSiteFailReason(a.cx, name, st.Err))
 		}
 		if err == nil {
@@ -571,6 +570,7 @@ func (a *App) signOut(s store.Site) {
 		a.status.Set(m)
 	})
 	a.syncClients()
+	a.forgetSiteCache(s.URL)
 	if a.siteID.GetUntracked() == s.ID {
 		a.listing.Refetch()
 	}

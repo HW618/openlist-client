@@ -270,7 +270,7 @@ func (a *App) toolbar(cx *core.Scope) core.Node {
 			return lucide.ChevronDown()
 		}
 		return lucide.ChevronUp()
-	}, Label: locales.SortToggleLabel(cx), OnPress: func() { a.sortDesc.Update(func(b bool) bool { return !b }) }, Size: 32, IconSize: 16}
+	}, Label: locales.SortDirLabel(cx), OnPress: func() { a.sortDesc.Update(func(b bool) bool { return !b }) }, Size: 32, IconSize: 16}
 	views := ui.IconButton{Icon: func() *core.SVG {
 		if a.view.Get() == store.ViewGrid {
 			return lucide.List()
@@ -301,7 +301,7 @@ func (a *App) metaLine(cx *core.Scope) core.Node {
 			}
 			return s
 		}
-		if r, ok := a.listing.Get(); ok && r.Dir == a.path.Get() && r.Provider != "" {
+		if r, ok := a.listing.Get(); ok && r.Dir == a.path.Get() && r.Provider != "" && !strings.EqualFold(r.Provider, "unknown") {
 			return s + " · " + locales.DriverLabel(cx, r.Provider)
 		}
 		if a.path.Get() == "/" {
@@ -343,7 +343,7 @@ func (a *App) bodyKind() string {
 		switch {
 		case n == 0 && a.siteAuth() == authRelogin:
 			return "relogin"
-		case n == 0 && a.listing.Loading():
+		case n == 0 && (!a.ready.Get() || a.listing.Loading()):
 			return "loading"
 		case n == 0 && a.listing.Err() != nil:
 			return "error"
@@ -407,7 +407,7 @@ func (a *App) errorView(cx *core.Scope) core.Node {
 			}
 			return locales.NeedLoginDesc(cx)
 		}
-		return errText(e)
+		return errText(cx, e)
 	}
 	retry := ui.Button{Text: locales.Retry(cx), Variant: ui.ButtonSecondary, OnPress: func() {
 		if strings.TrimSpace(a.query.GetUntracked()) != "" {
@@ -444,20 +444,25 @@ func itemKey(it browse.Item) string {
 
 // fileList is the files as rows, built as they come into view. The list is
 // built again whenever the items change, which a list does not notice by
-// itself when their number stays the same.
+// itself when their number stays the same, and whenever the Files tab is
+// shown again, because a hidden Android list can restore its rows out of order.
 func (a *App) fileList(cx *core.Scope) core.Node {
-	sum := core.NewMemo(cx, func() uint64 {
+	sum := core.NewMemo(cx, func() string {
 		h := fnv.New64a()
 		for _, it := range a.items.Get() {
 			_, _ = h.Write([]byte(itemKey(it)))
 			_, _ = h.Write([]byte{0})
 		}
-		return h.Sum64()
+		epoch := 0
+		if a.listEpoch != nil {
+			epoch = a.listEpoch.Get()
+		}
+		return strconv.Itoa(epoch) + ":" + strconv.FormatUint(h.Sum64(), 16)
 	})
 	return core.View{Style: fillStyle, Children: []core.Node{core.Each(
-		func() []uint64 { return []uint64{sum.Get()} },
-		func(v uint64) uint64 { return v },
-		func(cx *core.Scope, _ func() uint64, _ func() int) core.Node { return a.rows(cx) })}}
+		func() []string { return []string{sum.Get()} },
+		func(v string) string { return v },
+		func(cx *core.Scope, _ func() string, _ func() int) core.Node { return a.rows(cx) })}}
 }
 
 // rows is the list of rows itself.

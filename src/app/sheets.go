@@ -134,10 +134,9 @@ func (a *App) deleteSheet(cx *core.Scope, st sheetState) core.Node {
 			break
 		}
 	}
-	th := theme.Of(cx)
 	return a.sheetFrame(title, kids,
 		[]core.Node{ui.Button{Text: locales.Cancel(cx), Variant: ui.ButtonSecondary, Flex: 1, OnPress: a.closeSheet},
-			ui.Button{Text: locales.ConfirmDelete(cx), Flex: 1, Color: th.Danger, Disabled: busy.Get, OnPress: func() {
+			ui.Button{Text: locales.ConfirmDelete(cx), Flex: 1, Variant: ui.ButtonDanger, Disabled: busy.Get, OnPress: func() {
 				if busy.Get() {
 					return
 				}
@@ -237,7 +236,7 @@ func (a *App) addSiteSheet(cx *core.Scope, _ sheetState) core.Node {
 		done := func(err error) {
 			busy.Set(false)
 			if err != nil {
-				formErr.Set(locales.SignInFailed(cx, errText(err)))
+				formErr.Set(locales.SignInFailed(cx, errText(cx, err)))
 			}
 		}
 		if account {
@@ -330,7 +329,7 @@ func (a *App) signInSheet(cx *core.Scope, _ sheetState) core.Node {
 		a.signIn(user.Get(), pass.Get(), func(err error) {
 			busy.Set(false)
 			if err != nil {
-				problem.Set(locales.SignInFailed(cx, errText(err)))
+				problem.Set(locales.SignInFailed(cx, errText(cx, err)))
 			}
 		})
 	}
@@ -638,7 +637,7 @@ func (a *App) pickerSheet(cx *core.Scope, st sheetState) core.Node {
 	failed := core.Show{When: func() bool { return a.pickList.Err() != nil && !a.pickList.Loading() }, Then: func(cx *core.Scope) core.Node {
 		return txtf(cx, func() string {
 			if e := a.pickList.Err(); e != nil {
-				return errText(e)
+				return errText(cx, e)
 			}
 			return ""
 		}, theme.TypeCaption, cDanger)
@@ -756,11 +755,10 @@ func (a *App) setLocalDir(siteID, dir string) {
 
 // quitConfirmSheet asks the user before quitting while transfers are active.
 func (a *App) quitConfirmSheet(cx *core.Scope, _ sheetState) core.Node {
-	th := theme.Of(cx)
 	return a.sheetFrame(locales.QuitConfirmTitle(cx),
 		[]core.Node{txtf(cx, func() string { return locales.QuitConfirmBody(cx, max(1, running(a.tasks.Get()))) }, theme.TypeSmall, cSecond)},
 		[]core.Node{
 			ui.Button{Text: locales.QuitConfirmCancel(cx), Variant: ui.ButtonSecondary, Flex: 1, OnPress: a.closeSheet, TestID: "quit-cancel"},
-			ui.Button{Text: locales.QuitConfirmAction(cx), Flex: 1, Color: th.Danger, OnPress: a.confirmQuitNow, TestID: "quit-confirm"},
+			ui.Button{Text: locales.QuitConfirmAction(cx), Flex: 1, Variant: ui.ButtonDanger, OnPress: a.confirmQuitNow, TestID: "quit-confirm"},
 		})
 }

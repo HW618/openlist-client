@@ -43,6 +43,10 @@ android:
   # and transfer progress notifications. WAKE_LOCK keeps the CPU awake while the
   # dataSync foreground service runs a transfer with the screen off.
   permissions: [MANAGE_EXTERNAL_STORAGE, WRITE_EXTERNAL_STORAGE, POST_NOTIFICATIONS, WAKE_LOCK]
+  # LAN and emulator OpenList servers are often plain HTTP. Android 9+ blocks
+  # platform image, video and audio loads of those addresses unless this is on.
+  # The Go transfer engine can still reach HTTP without it; preview cannot.
+  uses_cleartext_traffic: true
   # Declares the dataSync foreground service that mobile.StartDataSync starts, so
   # the Go transfer engine keeps running while Android backgrounds the app.
   data_sync: true

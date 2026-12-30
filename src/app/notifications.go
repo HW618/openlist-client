@@ -412,11 +412,16 @@ func (a *App) notifyOfflineOutcomes(siteID string, list []openlist.OfflineTask, 
 	}
 	var entries []notifyEntry
 	alive := make(map[string]bool, len(list))
+	landed := false
 	for _, t := range list {
 		key := offlineSeenKey(siteID, t)
 		alive[key] = true
 		prev, seen := a.offlineSeen[key]
 		a.offlineSeen[key] = t.State
+		newlyDone := t.State == openlist.TaskSucceeded && ((seen && prev != t.State) || (!seen && baselineReady))
+		if newlyDone {
+			landed = true
+		}
 		if !seen {
 			if !baselineReady || !t.Finished() {
 				continue
@@ -438,6 +443,9 @@ func (a *App) notifyOfflineOutcomes(siteID string, list []openlist.OfflineTask, 
 		}
 	}
 	a.emitNotifications(entries)
+	if landed && a.listing != nil {
+		a.listing.Refetch()
+	}
 }
 
 // updateBadgeAndProgress sets the icon badge (active+failed), Dock/taskbar progress,
@@ -852,29 +860,44 @@ func (a *App) syncTransferBanner(snap []transfer.Task) {
 			bannerProgress = float32(pct)
 		}
 		a.transferBanner.Set(transferBannerState{
-			Visible:      true,
-			Ongoing:      true,
-			Heading:      locales.TransferBannerProgressHeading(a.cx),
-			Status:       status,
-			Title:        title,
-			Body:         body,
+			Visible: true,
+			Ongoing: true,
+			Heading: locales.TransferBannerProgressHeading(a.cx),
+			Status:  status,
+			Title:   title,
+			Body:    body,
 			// ui.Progress expects 0–100; Live Activity keeps the 0–1 fraction.
 			Progress:     bannerProgress,
 			ShowProgress: showProgress,
 		})
 		return
 	}
-	if a.notifyCount > 0 {
-		sumSig := "sum:" + strconv.Itoa(a.notifyCount) + ":" + strconv.Itoa(a.notifyOK) + ":" + strconv.Itoa(a.notifyFail)
+	done, fail, dlBytes, ulBytes := transferOutcomes(snap)
+	if a.notifyCount > 0 && done+fail > 0 {
+		sumSig := "sum:" + strconv.Itoa(done) + ":" + strconv.Itoa(fail) + ":" + strconv.FormatInt(dlBytes, 10) + ":" + strconv.FormatInt(ulBytes, 10)
 		if a.bannerDismissedSig == sumSig {
 			a.transferBanner.Set(transferBannerState{})
 			return
 		}
-		var dlBytes, ulBytes int64
-		for _, t := range snap {
-			if t.Status != transfer.Done {
-				continue
-			}
+		a.transferBanner.Set(transferBannerState{
+			Visible: true,
+			Ongoing: false,
+			Heading: locales.TransferBannerSummaryHeading(a.cx),
+			Title:   transferSummaryTitle(a.cx, done, fail),
+			Body:    locales.TransferBannerSummaryBody(a.cx, browse.Size(dlBytes), browse.Size(ulBytes)),
+		})
+		return
+	}
+	a.transferBanner.Set(transferBannerState{})
+}
+
+// transferOutcomes counts finished local uploads and downloads. Offline tasks
+// are left out: the Transfers banner's byte line only covers these transfers.
+func transferOutcomes(snap []transfer.Task) (done, fail int, dlBytes, ulBytes int64) {
+	for _, t := range snap {
+		switch t.Status {
+		case transfer.Done:
+			done++
 			sz := t.Total
 			if sz <= 0 {
 				sz = t.Done
@@ -884,17 +907,22 @@ func (a *App) syncTransferBanner(snap []transfer.Task) {
 			} else {
 				dlBytes += sz
 			}
+		case transfer.Failed:
+			fail++
 		}
-		a.transferBanner.Set(transferBannerState{
-			Visible: true,
-			Ongoing: false,
-			Heading: locales.TransferBannerSummaryHeading(a.cx),
-			Title:   a.summaryNotificationTitle(),
-			Body:    locales.TransferBannerSummaryBody(a.cx, browse.Size(dlBytes), browse.Size(ulBytes)),
-		})
-		return
 	}
-	a.transferBanner.Set(transferBannerState{})
+	return done, fail, dlBytes, ulBytes
+}
+
+func transferSummaryTitle(cx *core.Scope, done, fail int) string {
+	switch {
+	case done > 0 && fail > 0:
+		return locales.NotifySummaryMixed(cx, done+fail, strconv.Itoa(done), strconv.Itoa(fail))
+	case fail > 0:
+		return locales.NotifySummaryFailed(cx, fail)
+	default:
+		return locales.NotifySummaryDone(cx, done)
+	}
 }
 
 func (a *App) dismissTransferBanner() {
@@ -907,8 +935,8 @@ func (a *App) dismissTransferBanner() {
 		a.transferBanner.Set(transferBannerState{})
 		return
 	}
-	if a.notifyCount > 0 {
-		a.bannerDismissedSig = "sum:" + strconv.Itoa(a.notifyCount) + ":" + strconv.Itoa(a.notifyOK) + ":" + strconv.Itoa(a.notifyFail)
+	if done, fail, dlBytes, ulBytes := transferOutcomes(snap); done+fail > 0 {
+		a.bannerDismissedSig = "sum:" + strconv.Itoa(done) + ":" + strconv.Itoa(fail) + ":" + strconv.FormatInt(dlBytes, 10) + ":" + strconv.FormatInt(ulBytes, 10)
 	}
 	a.clearNotificationBatch()
 }

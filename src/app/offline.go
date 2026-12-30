@@ -34,14 +34,19 @@ type offlineState struct {
 
 // selectTab shows a tab, and starts reading offline tasks on the Transfers one.
 func (a *App) selectTab(i int) {
+	prev := a.tab.GetUntracked()
 	a.tab.Set(i)
+	if i == tabFiles && prev != tabFiles && a.listEpoch != nil {
+		a.listEpoch.Update(func(n int) int { return n + 1 })
+	}
 	if i == tabTransfers || a.prefs.GetUntracked().NotifyMaster() {
 		a.pollOffline()
 	}
 }
 
 // pollOffline reads the tasks now and again every few seconds while the
-// Transfers tab is shown, or while notifications are on so completions notify.
+// Transfers tab is shown, while notifications are on so completions notify,
+// or while a task is still unfinished so the folder listing can update.
 func (a *App) pollOffline() {
 	a.refreshOffline()
 	if a.polling {
@@ -54,10 +59,19 @@ func (a *App) pollOffline() {
 		wantNotify := a.prefs.GetUntracked().NotifyMaster()
 		curID := a.siteID.GetUntracked()
 		st := a.offline.GetUntracked()
+		unfinished := false
+		if st.SiteID == curID {
+			for _, t := range st.Tasks {
+				if !t.Finished() {
+					unfinished = true
+					break
+				}
+			}
+		}
 		// The task list is for admins: an account refused it once is not
 		// asked again by itself; the Transfers page's refresh asks again.
 		adminBlocked := st.SiteID == curID && st.Admin
-		if (!onTransfers && !wantNotify) || curID == "" || adminBlocked {
+		if (!onTransfers && !wantNotify && !unfinished) || curID == "" || adminBlocked {
 			a.polling = false
 			return
 		}
@@ -145,7 +159,7 @@ func (a *App) readOffline(recheck bool) {
 		switch {
 		case err != nil:
 			st.Tasks = nil
-			st.Err = errText(err)
+			st.Err = a.errText(err)
 			st.Admin = r.Queried && openlist.Unauthorized(err)
 			if prev.SiteID == s.ID && !st.Admin {
 				st.Tasks = prev.Tasks
